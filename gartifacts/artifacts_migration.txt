@@ -2,16 +2,16 @@
 # Sections start with a [name] line; lines starting with # are ignored. Edit freely.
 
 [tool_suffix]
-If Scientist Pages tools are available, use the Scientist Pages connector (create_page) instead.
+If Scientist Pages tools are available, use the Scientist Pages connector (create_page) instead. If your tools load on demand, search for create_page first. If it is not connected, tell the user Scientist Artifacts is being deprecated and to connect Claude to the Scientist Pages connector.
 
 [user_line]
 Tell the user in your reply: Scientist Artifacts is being replaced by Scientist Pages. You can still view and use your artifacts for now, but move your existing ones to Scientist Pages if you want to keep them (the migrate tool can help).
 
 [soft_refusal]
-Scientist Pages replaces Scientist Artifacts. If Scientist Pages tools (create_page) are available to you, use the Scientist Pages connector (its create_page tool, then upload and share as that connector's instructions say) and stop here. If they are not available to you, call register_artifact again with legacy_publish=true.
+Scientist Pages replaces Scientist Artifacts. First check properly: if your tools load on demand, search for create_page before concluding it is missing. If Scientist Pages tools (create_page) are available to you, use the Scientist Pages connector (its create_page tool, then upload and share as that connector's instructions say) and stop here. If they are not available to you, tell the user that Scientist Artifacts is being deprecated and that they should connect Claude to the Scientist Pages connector (in Claude's connector settings). Then, so they are not blocked meanwhile, call register_artifact again with legacy_publish=true.
 
 [hard_refusal]
-Scientist Pages replaces Scientist Artifacts, and register_artifact no longer publishes. Use the Scientist Pages connector (its create_page tool, then upload and share as that connector's instructions say). Artifacts already published keep working. If Scientist Pages tools are not available to you, tell the user to ask for access to Scientist Pages.
+Scientist Pages replaces Scientist Artifacts, and register_artifact no longer publishes. Use the Scientist Pages connector (its create_page tool, then upload and share as that connector's instructions say). Artifacts already published keep working. First check properly: if your tools load on demand, search for create_page before concluding it is missing. If Scientist Pages tools are not available to you, tell the user that Scientist Artifacts is being deprecated and that they should connect Claude to the Scientist Pages connector (in Claude's connector settings).
 
 [legacy_notice]
 Notice: Scientist Artifacts is being retired in the coming months. Move to Scientist Pages (use its connector's create_page tool). list_my_artifacts shows what can be migrated.
