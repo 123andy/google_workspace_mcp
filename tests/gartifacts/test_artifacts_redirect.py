@@ -3,6 +3,7 @@
 import inspect
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -396,3 +397,20 @@ class TestViewer:
         response = world.client.get(f"/a/{record.hash}-q3-board-deck/", headers=APP)
         assert "evil.example.com" not in response.text
         assert "<iframe" in response.text
+
+
+class TestMigrationSteps:
+    def test_last_step_tells_the_user_to_trash_and_the_model_not_to(self):
+        last = wording()["steps"].splitlines()[-1]
+        assert last.startswith("6. ")
+        assert "do not delete or trash anything yourself" in last
+        assert "update_page" in last and "recoverable" in last
+        assert "expires unless an owner renews it" in last
+
+    def test_no_tool_in_the_package_deletes_or_trashes_drive_files(self):
+        forbidden = (".delete(", "trashed=True", '"trashed": True', "'trashed': True")
+        package = Path(artifacts_tools.__file__).parent
+        for path in package.glob("*.py"):
+            text = path.read_text(encoding="utf-8")
+            for token in forbidden:
+                assert token not in text, f"{path.name} contains {token}"

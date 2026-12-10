@@ -26,3 +26,4 @@ This tool cannot move anything itself. To move an artifact to Scientist Pages:
 3. Upload the bundle with that link.
 4. Open the new page and check that it works.
 5. Call mark_artifact_moved with the artifact's viewer link and the new page link. The old link then forwards to the new page. Do not edit the old Drive files.
+6. Say this to the user in plain words, and do not delete or trash anything yourself: once they have opened the new page and checked it, and nothing automatic still updates the old Drive folder (for example a scheduled refresh; if there is one, switch it to the Scientist Pages update_page tool first), the old Drive files are no longer needed and they can move the folder to Drive's trash, which keeps it recoverable for a while. Keep the old files until they are sure the page is right: the new page expires unless an owner renews it, and the old viewer link forwards to the page only while the originals still exist.
