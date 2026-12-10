@@ -1,0 +1,28 @@
+# Wording for the move from Scientist Artifacts to Scientist Pages.
+# Sections start with a [name] line; lines starting with # are ignored. Edit freely.
+
+[tool_suffix]
+If Scientist Pages tools are available, use them (/publish-page) instead.
+
+[user_line]
+Tell the user in your reply: Scientist Artifacts is being replaced by Scientist Pages. You can still view and use your artifacts for now, but move your existing ones to Scientist Pages if you want to keep them (the migrate tool can help).
+
+[soft_refusal]
+Scientist Pages replaces Scientist Artifacts. If Scientist Pages tools (create_page) are available to you, use /publish-page and stop here. If they are not available to you, call register_artifact again with legacy_publish=true.
+
+[hard_refusal]
+Scientist Pages replaces Scientist Artifacts, and register_artifact no longer publishes. Use the Scientist Pages tools (create_page) with /publish-page. Artifacts already published keep working. If Scientist Pages tools are not available to you, tell the user to ask for access to Scientist Pages.
+
+[legacy_notice]
+Notice: Scientist Artifacts is being retired in the coming months. Move to Scientist Pages (/publish-page). list_my_artifacts shows what can be migrated.
+
+[retirement_notice]
+Scientist Artifacts may be retired in the coming months.
+
+[steps]
+This tool cannot move anything itself. To move an artifact to Scientist Pages:
+1. Read the bundle's files from its Drive folder with the Google Drive connector.
+2. Create a page with the Scientist Pages create_page tool. It returns a one-time upload link.
+3. Upload the bundle with that link.
+4. Open the new page and check that it works.
+5. Call mark_artifact_moved with the artifact's viewer link and the new page link. The old link then forwards to the new page. Do not edit the old Drive files.

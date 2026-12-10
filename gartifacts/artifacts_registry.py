@@ -35,6 +35,7 @@ class ArtifactRecord:
     slug: str
     registered_at: float
     last_seen: float
+    moved_to: Optional[str] = None
 
 
 class ArtifactRegistry(ABC):
@@ -56,6 +57,17 @@ class ArtifactRegistry(ABC):
     def refresh(self, artifact_hash: str, title: str) -> Optional[ArtifactRecord]:
         """Update the title and slug and mark the bundle as seen."""
 
+    def list_by_owner(self, owner_email: str) -> list:
+        """The owner's bundles, newest first. Backends that lack it raise."""
+        raise NotImplementedError
+
+    def set_moved(
+        self, artifact_hash: str, owner_email: str, moved_to: Optional[str]
+    ) -> Optional[ArtifactRecord]:
+        """Set (or clear, with None) the forwarding URL, only if ``owner_email`` is
+        the registrant. Returns the record, or None when not found or not the owner."""
+        raise NotImplementedError
+
 
 class SqliteArtifactRegistry(ArtifactRegistry):
     """SQLite registry. ``:memory:`` is supported for tests and stateless runs."""
@@ -68,9 +80,20 @@ class SqliteArtifactRegistry(ArtifactRegistry):
             title TEXT NOT NULL,
             slug TEXT NOT NULL,
             registered_at REAL NOT NULL,
-            last_seen REAL NOT NULL
+            last_seen REAL NOT NULL,
+            moved_to TEXT
         )
     """
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """Add columns introduced after a registry file was first created."""
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(artifacts)")}
+        if "moved_to" not in columns:
+            try:
+                conn.execute("ALTER TABLE artifacts ADD COLUMN moved_to TEXT")
+            except sqlite3.OperationalError:
+                pass  # another process added it first
 
     def __init__(self, path: str):
         self._path = path
@@ -82,6 +105,7 @@ class SqliteArtifactRegistry(ArtifactRegistry):
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
             with self._connection() as conn:
                 conn.execute(self._SCHEMA)
+                self._migrate(conn)
             os.chmod(path, 0o600)
 
     def _connect(self) -> sqlite3.Connection:
@@ -89,6 +113,7 @@ class SqliteArtifactRegistry(ArtifactRegistry):
             self._path, timeout=10, isolation_level=None, check_same_thread=False
         )
         conn.execute(self._SCHEMA)
+        self._migrate(conn)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -112,6 +137,7 @@ class SqliteArtifactRegistry(ArtifactRegistry):
             slug=row["slug"],
             registered_at=row["registered_at"],
             last_seen=row["last_seen"],
+            moved_to=row["moved_to"],
         )
 
     def register(self, folder_id: str, owner_email: str, title: str) -> ArtifactRecord:
@@ -179,6 +205,30 @@ class SqliteArtifactRegistry(ArtifactRegistry):
                 "UPDATE artifacts SET title = ?, slug = ?, last_seen = ? WHERE hash = ?",
                 (title, slugify(title), now, artifact_hash),
             )
+            row = conn.execute(
+                "SELECT * FROM artifacts WHERE hash = ?", (artifact_hash,)
+            ).fetchone()
+        return self._record(row) if row is not None else None
+
+    def list_by_owner(self, owner_email: str) -> list:
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM artifacts WHERE owner_email = ? "
+                "ORDER BY registered_at DESC",
+                (owner_email.strip().lower(),),
+            ).fetchall()
+        return [self._record(row) for row in rows]
+
+    def set_moved(
+        self, artifact_hash: str, owner_email: str, moved_to: Optional[str]
+    ) -> Optional[ArtifactRecord]:
+        with self._connection() as conn:
+            cursor = conn.execute(
+                "UPDATE artifacts SET moved_to = ? WHERE hash = ? AND owner_email = ?",
+                (moved_to, artifact_hash, owner_email.strip().lower()),
+            )
+            if cursor.rowcount == 0:
+                return None
             row = conn.execute(
                 "SELECT * FROM artifacts WHERE hash = ?", (artifact_hash,)
             ).fetchone()
