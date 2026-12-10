@@ -159,6 +159,7 @@ filterwarnings = [
 
 [tool.setuptools.package-data]
 core = ["tool_tiers.yaml"]
+gartifacts = ["artifacts_migration.txt"]
 
 [tool.uv]
 # Security floors for transitively-pulled deps (not direct dependencies).

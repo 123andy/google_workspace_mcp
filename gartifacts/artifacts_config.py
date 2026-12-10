@@ -36,6 +36,14 @@ ROUTE_MARKER_HEADER = "x-artifacts-route"
 APP_MARKER = "app"
 CONTENT_MARKER = "content"
 
+# Retirement redirect: "off" (default, nothing changes), "soft" (register_artifact asks
+# for legacy_publish=true and adds notices) or "hard" (register_artifact refuses).
+PAGES_REDIRECT_ENV = "WORKSPACE_MCP_ARTIFACTS_PAGES_REDIRECT"
+REDIRECT_MODES = ("off", "soft", "hard")
+# Comma-separated hosts a moved artifact may forward to (exact match, https only).
+MOVED_HOSTS_ENV = "WORKSPACE_MCP_ARTIFACTS_MOVED_HOSTS"
+DEFAULT_MOVED_HOSTS = ("scientistpages.com",)
+
 _TRUE = {"1", "true", "yes", "on"}
 
 
@@ -46,6 +54,27 @@ def _flag(name: str) -> bool:
 def artifacts_enabled() -> bool:
     """True when the artifacts tools should load by default."""
     return _flag(ARTIFACTS_ENV)
+
+
+def redirect_mode() -> str:
+    """The retirement redirect mode; anything unrecognised means "off"."""
+    value = os.getenv(PAGES_REDIRECT_ENV, "").strip().lower()
+    if value and value not in REDIRECT_MODES:
+        logger.warning(
+            "Ignoring %s=%r (use off, soft or hard)", PAGES_REDIRECT_ENV, value
+        )
+        return "off"
+    return value or "off"
+
+
+def moved_hosts() -> Tuple[str, ...]:
+    """Hosts a moved artifact may forward to: the default plus any configured."""
+    extra = [
+        h.strip().lower()
+        for h in os.getenv(MOVED_HOSTS_ENV, "").split(",")
+        if h.strip()
+    ]
+    return DEFAULT_MOVED_HOSTS + tuple(h for h in extra if h not in DEFAULT_MOVED_HOSTS)
 
 
 def viewer_enabled() -> bool:

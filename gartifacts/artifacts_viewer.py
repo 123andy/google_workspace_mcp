@@ -59,6 +59,7 @@ from gartifacts.artifacts_policy import (
     build_csp,
     load_policy,
 )
+from gartifacts.artifacts_redirect import MovedLinkError, validate_moved_url
 from gartifacts.artifacts_registry import get_artifact_registry
 from gartifacts.artifacts_shell import (
     ICON_ROUTE,
@@ -273,6 +274,48 @@ async def _check_folder(
     return meta
 
 
+def _moved_page(record: Any, email: str, request: Request) -> Optional[HTMLResponse]:
+    """The forwarding page for an artifact marked as moved, else None.
+
+    The registrant can still open the old content with ``?original=1``. The target was
+    validated when it was stored and is checked again here, so a bad stored value
+    shows the normal artifact instead of forwarding.
+    """
+    target = getattr(record, "moved_to", None)
+    if not target:
+        return None
+    if (
+        request.query_params.get("original") == "1"
+        and email.lower() == record.owner_email
+    ):
+        return None
+    try:
+        target = validate_moved_url(target)
+    except MovedLinkError:
+        logger.error("Stored moved_to for %s is not allowed; ignoring it", record.hash)
+        return None
+    safe = html.escape(target, quote=True)
+    body = (
+        "<!doctype html><html lang=en><meta charset=utf-8>"
+        "<title>This artifact has moved</title>"
+        f'<meta http-equiv=refresh content="5;url={safe}">'
+        '<body style="font:16px system-ui;margin:3rem auto;max-width:34rem">'
+        "<h1>This artifact has moved to Scientist Pages</h1>"
+        "<p>You will be taken to the new page in a few seconds.</p>"
+        f'<p><a href="{safe}" style="display:inline-block;padding:.6rem 1.2rem;'
+        'background:#1f3a5f;color:#fff;border-radius:6px;text-decoration:none">'
+        "Open on Scientist Pages</a></p></body></html>"
+    )
+    return HTMLResponse(
+        body,
+        headers={
+            **_SECURITY_HEADERS,
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; "
+            "frame-ancestors 'none'",
+        },
+    )
+
+
 async def viewer_page(request: Request) -> Response:
     """``GET /a/<hash>-<slug>/<path>``: authorise the viewer and return the shell."""
     request_id = uuid.uuid4().hex[:12]
@@ -301,6 +344,17 @@ async def viewer_page(request: Request) -> Response:
             request_id=request_id,
         )
         return _unavailable()
+
+    moved = _moved_page(record, email, request)
+    if moved is not None:
+        log_event(
+            "view",
+            user=email,
+            hash=record.hash,
+            outcome="moved",
+            request_id=request_id,
+        )
+        return moved
 
     here = f"/a/{segment}/{quote(path)}"
     content_origin = content_base_url()

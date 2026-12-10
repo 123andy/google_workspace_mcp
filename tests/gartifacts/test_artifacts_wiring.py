@@ -114,4 +114,9 @@ def test_artifacts_permission_level():
 def test_tool_tiers_list_the_tools():
     with open("core/tool_tiers.yaml", "r", encoding="utf-8") as handle:
         tiers = yaml.safe_load(handle)
-    assert tiers["artifacts"]["core"] == ["register_artifact", "get_artifact_policy"]
+    assert tiers["artifacts"]["core"] == [
+        "register_artifact",
+        "get_artifact_policy",
+        "list_my_artifacts",
+        "mark_artifact_moved",
+    ]

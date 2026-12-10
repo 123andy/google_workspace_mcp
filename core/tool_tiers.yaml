@@ -183,5 +183,7 @@ artifacts:
   core:
     - register_artifact
     - get_artifact_policy
+    - list_my_artifacts
+    - mark_artifact_moved
   extended: []
   complete: []

@@ -6,6 +6,8 @@ Lets people publish small client-side web pages ("artifacts") to Google Drive an
 
 - **`register_artifact`** (tool): publishes a bundle folder you own at `Claude/Artifacts/<bundle>` in your My Drive, after checking the folder's ownership and location and scanning its files against the content policy. Returns the viewer link and any warnings. Needs only the Drive read-only scope.
 - **`get_artifact_policy`** (tool): returns the content policy (allowed hosts per resource type, size limits, what the sandbox forbids, a rules block for the model that builds the artifact).
+- **`list_my_artifacts`** (tool): lists your own registered bundles (title, viewer link, Drive folder and whether it still exists, registration date) with a retirement notice and the migration steps. Read-only; it cannot move anything.
+- **`mark_artifact_moved`** (tool): the registrant points an old artifact at its new Scientist Pages page (`https://<allowed host>/p/<page id>`); leave the link empty to clear it. See *Retiring artifacts*.
 - **Viewer routes** (when the viewer is on): `/a/<hash>-<slug>/<path>` shows the sandboxed page behind sign-in; `/c/<token>/<path>` serves the files on a separate host; `/csp-report` receives policy violation reports.
 
 A *bundle* is a Drive folder with an `index.html` at its top level and other pages and assets beside or below it, referenced by relative paths. The owner registers it; only registered bundles are served, and a path is resolved by walking down from the registered folder, so nothing outside it can be addressed.
@@ -23,7 +25,27 @@ A *bundle* is a Drive folder with an `index.html` at its top level and other pag
 | `WORKSPACE_MCP_ARTIFACTS_TOKEN_KEY` | Secret (at least 16 characters) used to encrypt content tokens. |
 | `WORKSPACE_MCP_ARTIFACTS_TOKEN_TTL_SECONDS` | Token lifetime, 60 to 86400 (default 3600). |
 | `WORKSPACE_MCP_ARTIFACTS_REGISTRY_PATH` | SQLite file for the registry (default: `artifacts.sqlite` in the credentials directory). |
+| `WORKSPACE_MCP_ARTIFACTS_PAGES_REDIRECT` | `off` (default: no change), `soft` or `hard`. See *Retiring artifacts*. Anything else is treated as `off`. |
+| `WORKSPACE_MCP_ARTIFACTS_MOVED_HOSTS` | Extra comma-separated hosts a moved artifact may forward to (default: `scientistpages.com` only; exact host, https, no port). |
 | `WORKSPACE_MCP_ARTIFACTS_CSP_PROFILE` | JSON file replacing the default host lists (`script`, `style`, `font`, `img`, `connect`), `allow_unsafe_eval` and `limits`. Hosts where anyone can publish content (for example `*.github.io`) are refused. |
+
+## Retiring artifacts
+
+`WORKSPACE_MCP_ARTIFACTS_PAGES_REDIRECT` steers people to Scientist Pages without breaking what exists. Nothing changes until it is set.
+
+| Mode | `register_artifact` | `get_artifact_policy` and tool descriptions |
+| --- | --- | --- |
+| `off` | As before. | As before. |
+| `soft` | Does not register unless called with `legacy_publish=true`; without it, it tells the model to use the Scientist Pages connector (`create_page`) if its tools exist, else to tell the user to connect Scientist Pages and call again with the flag. With the flag it registers and adds a retirement notice. | Add "If Scientist Pages tools are available, use the Scientist Pages connector (create_page) instead." The policy stays valid JSON and gains a `say_to_user` key. |
+| `hard` | Always refuses with the redirect, whatever the flag. | As `soft`. |
+
+In `soft` and `hard`, every answer from the artifacts tools also ends with a line telling the model to tell the user that Scientist Artifacts is being replaced. Existing artifacts and their links keep working in every mode, and `list_my_artifacts` and `mark_artifact_moved` are available in every mode. All wording, including the migration steps, is in `artifacts_migration.txt`; editing it needs no code change.
+
+A server cannot see whether the caller's client has the Scientist Pages connector. The check, the advice to connect it and the fall back to `legacy_publish=true` are instruction text for the model, not something the server verifies; the fall back is there so people who do not have the connector yet are not blocked.
+
+**Moved artifacts.** After a page is created and checked, the registrant calls `mark_artifact_moved`. Only the registrant can set or clear it. The link must be `https`, on an allowed host, shaped `/p/<id>` (6 letters or digits, or 22 of `A-Za-z0-9_-`), with no user name, port, query or fragment, and it is checked again when served. The artifact's `/a/...` address (behind the same sign-in as before) then shows "This artifact has moved to Scientist Pages", a button and an automatic forward after 5 seconds, instead of the sandboxed content. The registrant can still reach the old content by adding `?original=1`. Content-host routes are unchanged. Old registry files gain a nullable `moved_to` column on first start; existing rows stay empty. Other registry backends need `list_by_owner` and `set_moved` (the base class raises `NotImplementedError`) and a `moved_to` field on their records.
+
+Once the artifacts service itself is turned off, keeping these links alive needs only a small redirect-only service that looks up `moved_to` by hash and serves the forwarding page. That service is not built here.
 
 ## Deployment shape
 
