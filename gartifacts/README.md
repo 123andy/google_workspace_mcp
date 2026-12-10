@@ -36,7 +36,7 @@ A *bundle* is a Drive folder with an `index.html` at its top level and other pag
 | Mode | `register_artifact` | `get_artifact_policy` and tool descriptions |
 | --- | --- | --- |
 | `off` | As before. | As before. |
-| `soft` | Does not register unless called with `legacy_publish=true`; without it, it tells the model to use `/publish-page` if Scientist Pages tools exist, else to call again with the flag. With the flag it registers and adds a retirement notice. | Add "If Scientist Pages tools are available, use them (/publish-page) instead." The policy stays valid JSON and gains a `say_to_user` key. |
+| `soft` | Does not register unless called with `legacy_publish=true`; without it, it tells the model to use the Scientist Pages connector (`create_page`) if its tools exist, else to call again with the flag. With the flag it registers and adds a retirement notice. | Add "If Scientist Pages tools are available, use the Scientist Pages connector (create_page) instead." The policy stays valid JSON and gains a `say_to_user` key. |
 | `hard` | Always refuses with the redirect, whatever the flag. | As `soft`. |
 
 In `soft` and `hard`, every answer from the artifacts tools also ends with a line telling the model to tell the user that Scientist Artifacts is being replaced. Existing artifacts and their links keep working in every mode, and `list_my_artifacts` and `mark_artifact_moved` are available in every mode. All wording, including the migration steps, is in `artifacts_migration.txt`; editing it needs no code change.

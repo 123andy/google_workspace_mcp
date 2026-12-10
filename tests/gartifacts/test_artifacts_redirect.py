@@ -115,7 +115,10 @@ class TestDescriptions:
             def other():
                 """Does a thing."""
 
-            assert "use them (/publish-page) instead" in with_tool_suffix(other).__doc__
+            assert (
+                "use the Scientist Pages connector (create_page) instead"
+                in with_tool_suffix(other).__doc__
+            )
 
 
 class TestRegisterOff:
@@ -153,7 +156,8 @@ class TestRegisterSoft:
         text = await register(drive, OWNER, folder)
         assert registry.get_by_folder(folder) is None
         assert "create_page" in text and "legacy_publish=true" in text
-        assert "/publish-page" in text and USER_LINE in text
+        assert "its create_page tool" in text and "/publish-page" not in text
+        assert USER_LINE in text
 
     @pytest.mark.asyncio
     async def test_with_flag_registers_and_adds_notice(self, registry):
