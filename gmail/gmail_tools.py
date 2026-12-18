@@ -718,6 +718,7 @@ async def _fetch_message_with_retry(
     message_format: Literal["metadata", "full", "raw"],
     log_prefix: str,
     max_retries: int = 3,
+    stop_on_blocking_limit: bool = False,
 ):
     """Fetch a single Gmail message, retrying transient failures."""
     return await _fetch_with_retry(
@@ -728,6 +729,7 @@ async def _fetch_message_with_retry(
         item_label="message",
         log_prefix=log_prefix,
         max_retries=max_retries,
+        stop_on_blocking_limit=stop_on_blocking_limit,
     )
 
 
@@ -736,6 +738,7 @@ async def _fetch_thread_with_retry(
     thread_id: str,
     log_prefix: str,
     max_retries: int = 3,
+    stop_on_blocking_limit: bool = False,
 ):
     """Fetch a single Gmail thread, retrying transient failures."""
     return await _fetch_with_retry(
@@ -744,6 +747,7 @@ async def _fetch_thread_with_retry(
         item_label="thread",
         log_prefix=log_prefix,
         max_retries=max_retries,
+        stop_on_blocking_limit=stop_on_blocking_limit,
     )
 
 
@@ -1955,6 +1959,7 @@ async def _fetch_search_result_headers(
                     message_format="metadata",
                     log_prefix="search_gmail_messages",
                     max_retries=retries,
+                    stop_on_blocking_limit=True,
                 ),
                 GMAIL_REQUEST_DELAY,
             )
@@ -2612,6 +2617,7 @@ async def get_gmail_messages_content_batch(
                     message_format=message_format,
                     log_prefix="get_gmail_messages_content_batch",
                     max_retries=retries,
+                    stop_on_blocking_limit=True,
                 ),
                 GMAIL_REQUEST_DELAY,
             )
@@ -5054,6 +5060,7 @@ async def get_gmail_threads_content_batch(
                     thread_id=tid,
                     log_prefix="get_gmail_threads_content_batch",
                     max_retries=retries,
+                    stop_on_blocking_limit=True,
                 ),
                 GMAIL_REQUEST_DELAY,
             )
@@ -5733,6 +5740,7 @@ async def _verify_batch_label_changes(
                     item_label="message",
                     log_prefix="batch_modify_gmail_message_labels",
                     max_retries=retries,
+                    stop_on_blocking_limit=True,
                 ),
                 GMAIL_REQUEST_DELAY,
             )

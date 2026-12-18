@@ -321,6 +321,47 @@ async def test_concurrency_fallback_stops_at_the_per_minute_limit(
             assert f"{item_id}: <HttpError 429" in result
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("site", list(SITES))
+async def test_5xx_fallback_does_not_retry_the_per_minute_limit(
+    monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    """After a 5xx batch failure, a per-minute refusal is neither retried nor followed."""
+    run, before, _ = SITES[site]
+    service, fake_http = _gmail(
+        monkeypatch,
+        [*before, _json(503, _error(503, "backendError")), _json(429, PER_MINUTE_429)],
+    )
+
+    result = await run(service)
+
+    assert len(fake_http.requests) - len(before) == 1 + 1
+    assert PER_MINUTE_LIMIT_HINT in result
+    if site == "search-headers":
+        assert result.count("Headers: not fetched (Gmail rate limit or quota)") == 5
+    elif site == "label-verify":
+        assert "Could not verify (5)" in result
+    else:
+        for item_id in IDS:
+            assert f"{item_id}: <HttpError 429" in result
+
+
+@pytest.mark.asyncio
+async def test_5xx_fallback_still_retries_a_5xx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _json(503, _error(503, "backendError"))
+    service, fake_http = _gmail(
+        monkeypatch,
+        [backend, backend, *[_json(200, _METADATA % i) for i in IDS]],
+    )
+
+    result = await _content(service)
+
+    assert len(fake_http.requests) == 1 + 1 + len(IDS)
+    assert "HttpError" not in result
+
+
 def test_daily_quota_mentioning_concurrency_is_not_a_concurrency_error() -> None:
     body = _google_error(429, "Too many concurrent requests for user.").replace(
         "rateLimitExceeded", "dailyLimitExceeded"
