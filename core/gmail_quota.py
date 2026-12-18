@@ -57,6 +57,8 @@ DEFAULT_METER_ENABLED = True
 
 LOG_PREFIX = "[GMAIL_QUOTA]"
 PARTS_LOG_PREFIX = "[GMAIL_QUOTA_PARTS]"
+# Startup and fault messages, kept apart so request lines can be counted.
+NOTICE_PREFIX = "[GMAIL_QUOTA_NOTICE]"
 
 GMAIL_HOST = "gmail.googleapis.com"
 COUNTER_TABLE = "workspace_mcp_gmail_units"
@@ -241,7 +243,7 @@ def _method_patterns() -> tuple[tuple[str, re.Pattern[str], str], ...]:
     try:
         discovery = json.loads(document.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        logger.warning(f"{LOG_PREFIX} Gmail discovery document unreadable: {exc}")
+        logger.warning(f"{NOTICE_PREFIX} Gmail discovery document unreadable: {exc}")
         return ()
 
     entries: list[tuple[int, str, re.Pattern[str], str]] = []
@@ -303,7 +305,7 @@ def price_request(http_method: str, uri: str) -> PricedRequest:
         depth = parsed.path.count("/")
         _warn_once(
             f"path:{http_method}:{depth}",
-            f"{LOG_PREFIX} Unrecognised Gmail request ({http_method.upper()}, "
+            f"{NOTICE_PREFIX} Unrecognised Gmail request ({http_method.upper()}, "
             f"{depth} path segments); charging {UNKNOWN_METHOD_UNITS} units",
         )
         return PricedRequest("unknown", UNKNOWN_METHOD_UNITS)
@@ -311,7 +313,7 @@ def price_request(http_method: str, uri: str) -> PricedRequest:
     if units is None:
         _warn_once(
             f"method:{name}",
-            f"{LOG_PREFIX} No published unit cost for Gmail {name}; "
+            f"{NOTICE_PREFIX} No published unit cost for Gmail {name}; "
             f"charging {UNKNOWN_METHOD_UNITS} units",
         )
         return PricedRequest(name, UNKNOWN_METHOD_UNITS)
@@ -351,7 +353,10 @@ def error_reason(content: Any) -> Optional[str]:
     if not isinstance(error, dict):
         return None
     for key in ("errors", "details"):
-        for item in error.get(key) or []:
+        items = error.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
             if isinstance(item, dict) and isinstance(item.get("reason"), str):
                 return item["reason"]
     status = error.get("status")
@@ -378,17 +383,25 @@ def parse_batch_response(
         message = parser.close()
         if not message.is_multipart():
             return None
-        outcomes = []
-        for part in message.get_payload():
-            payload = part.get_payload()
-            status_line, _, rest = payload.partition("\n")
-            status = int(status_line.split(" ", 2)[1])
-            body = re.split(r"\r?\n\r?\n", rest, maxsplit=1)
-            reason = error_reason(body[1]) if status >= 400 and len(body) > 1 else None
-            outcomes.append(PartOutcome(status, reason))
-        return outcomes
+        parts = message.get_payload()
     except (IndexError, ValueError, TypeError, AttributeError):
         return None
+    if not isinstance(parts, list):
+        return None
+    return [_part_outcome(part) for part in parts]
+
+
+def _part_outcome(part: Any) -> PartOutcome:
+    """One batch part's outcome; ``status=0`` when the part can't be read."""
+    try:
+        payload = part.get_payload()
+        status_line, _, rest = payload.partition("\n")
+        status = int(status_line.split(" ", 2)[1])
+        body = re.split(r"\r?\n\r?\n", rest, maxsplit=1)
+        reason = error_reason(body[1]) if status >= 400 and len(body) > 1 else None
+        return PartOutcome(status, reason)
+    except Exception:
+        return PartOutcome(0, None)
 
 
 # Reasons for limits that reset within a minute, so a short wait and one retry
@@ -523,14 +536,24 @@ class GmailUnitCounter:
         logger.warning(message)
 
     def add(self, user: str, units: int) -> Optional[int]:
+        """Add and wait for the running total (``submit`` then ``result``)."""
+        return self.submit(user, units).result()
+
+    def submit(self, user: str, units: int) -> "Reservation":
+        """Start adding ``units``; collect the total later with ``result()``.
+
+        The shared counter's round trip runs on the server loop while the
+        caller's Gmail request is in flight, so it adds no latency unless it
+        is slower than the request.
+        """
         if self._backend is None:
-            return self._memory.add(user, units)
+            return Reservation(self, value=self._memory.add(user, units))
         loop = self._loop
         if loop is None or loop.is_closed():
             self._warn(
-                "no-loop", f"{LOG_PREFIX} counter has no event loop; not counted"
+                "no-loop", f"{NOTICE_PREFIX} counter has no event loop; not counted"
             )
-            return None
+            return Reservation(self)
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -538,26 +561,58 @@ class GmailUnitCounter:
         else:
             self._warn(
                 "loop-thread",
-                f"{LOG_PREFIX} Gmail request made on an event-loop thread; not counted",
+                f"{NOTICE_PREFIX} Gmail request made on an event-loop thread; not counted",
             )
-            return None
+            return Reservation(self)
         future = asyncio.run_coroutine_threadsafe(self._backend.add(user, units), loop)
+        return Reservation(
+            self, future=future, deadline=time.monotonic() + self._timeout
+        )
+
+    def _collect(
+        self, future: concurrent.futures.Future, deadline: float
+    ) -> Optional[int]:
+        backend = self._backend.name if self._backend else "counter"
         try:
-            return future.result(timeout=self._timeout)
+            return future.result(timeout=max(0.0, deadline - time.monotonic()))
         except concurrent.futures.TimeoutError:
             future.cancel()
             self._warn(
                 "timeout",
-                f"{LOG_PREFIX} {self._backend.name} counter took over "
-                f"{self._timeout:g}s; request not counted",
+                f"{NOTICE_PREFIX} {backend} counter took over {self._timeout:g}s; "
+                "request not counted",
             )
         except Exception as exc:
             self._warn(
                 "error",
-                f"{LOG_PREFIX} {self._backend.name} counter failed "
-                f"({type(exc).__name__}: {exc}); request not counted",
+                f"{NOTICE_PREFIX} {backend} counter failed ({type(exc).__name__}); "
+                "request not counted",
             )
         return None
+
+
+class Reservation:
+    """A pending (or settled) addition to a user's per-minute count."""
+
+    def __init__(
+        self,
+        counter: GmailUnitCounter,
+        *,
+        value: Optional[int] = None,
+        future: Optional[concurrent.futures.Future] = None,
+        deadline: float = 0.0,
+    ) -> None:
+        self._counter = counter
+        self._value = value
+        self._future = future
+        self._deadline = deadline
+
+    def result(self) -> Optional[int]:
+        """The user's running total, or None if it could not be had in time."""
+        if self._future is not None:
+            self._value = self._counter._collect(self._future, self._deadline)
+            self._future = None
+        return self._value
 
 
 _counter = GmailUnitCounter()
@@ -599,13 +654,13 @@ async def start_gmail_quota_meter() -> GmailUnitCounter:
             # The statement is idempotent and retried implicitly: every add
             # reports its own failure, so a database that comes up later works.
             logger.warning(
-                f"{LOG_PREFIX} could not prepare the {backend.name} counter "
-                f"({type(exc).__name__}: {exc}); will keep trying per request"
+                f"{NOTICE_PREFIX} could not prepare the {backend.name} counter "
+                f"({type(exc).__name__}); it is created on first use instead"
             )
     counter = GmailUnitCounter(backend, asyncio.get_running_loop())
     set_gmail_unit_counter(counter)
     logger.info(
-        f"{LOG_PREFIX} metering {'on' if enabled else 'off'}; "
+        f"{NOTICE_PREFIX} metering {'on' if enabled else 'off'}; "
         f"counter={counter.backend_name} limit={limit} units/user/minute"
     )
     return counter
@@ -633,43 +688,58 @@ def _method_label(priced: list[PricedRequest], batch: bool) -> str:
     return f"batch:{'+'.join(names)}"
 
 
-def meter_gmail_request(
-    send: Callable[[], tuple[Any, Any]],
-    *,
-    user: Optional[str],
-    http_method: str,
-    uri: str,
-    body: Any,
-) -> tuple[Any, Any]:
-    """Count, send and log one Gmail HTTP request; return ``send()``'s result."""
-    if not _lenient(is_gmail_quota_meter_enabled, DEFAULT_METER_ENABLED):
-        return send()
+_meter_warning_lock = threading.Lock()
+_meter_last_warning: dict[str, float] = {}
 
+
+def _warn_meter_fault(stage: str, exc: BaseException) -> None:
+    """Log a metering bug at most once a minute per stage; never raise."""
+    now = time.monotonic()
+    with _meter_warning_lock:
+        last = _meter_last_warning.get(stage)
+        if last is not None and now - last < _WARN_INTERVAL_SECONDS:
+            return
+        _meter_last_warning[stage] = now
+    logger.warning(
+        f"{NOTICE_PREFIX} metering failed while {stage} ({type(exc).__name__}); "
+        "request unaffected"
+    )
+
+
+@dataclass
+class _Metered:
+    user_key: Optional[str]
+    batch: bool
+    priced: list[PricedRequest]
+    units: int
+    reservation: Optional[Reservation]
+    fields: str
+    limit: int
+
+
+def _prepare(user: Optional[str], http_method: str, uri: str, body: Any) -> _Metered:
     batch = is_batch_uri(uri)
     priced = price_batch(body) if batch else [price_request(http_method, uri)]
     units = sum(p.units for p in priced)
     user_key = user.strip().lower() if user else None
-    minute_units = _counter.add(user_key, units) if user_key else None
-    limit = _lenient(get_gmail_user_units_per_minute, DEFAULT_USER_UNITS_PER_MINUTE)
-
+    reservation = _counter.submit(user_key, units) if user_key else None
     fields = (
         f"user={_token(user_key)} tool={_token(get_current_tool_name())} "
         f"method={_token(_method_label(priced, batch))} parts={len(priced)} units={units}"
     )
-    tail = f"minute_units={_token(minute_units)} limit={limit}"
+    limit = _lenient(get_gmail_user_units_per_minute, DEFAULT_USER_UNITS_PER_MINUTE)
+    return _Metered(user_key, batch, priced, units, reservation, fields, limit)
 
-    try:
-        response, content = send()
-    except Exception as exc:
-        logger.info(
-            f"{LOG_PREFIX} {fields} status=error reason={_token(type(exc).__name__)} "
-            f"rejected_parts=- {tail}"
-        )
-        raise
 
+def _tail(metered: _Metered) -> str:
+    minute_units = metered.reservation.result() if metered.reservation else None
+    return f"minute_units={_token(minute_units)} limit={metered.limit}"
+
+
+def _log_response(metered: _Metered, response: Any, content: Any) -> None:
     status = int(getattr(response, "status", 0) or 0)
     outcomes: Optional[list[PartOutcome]] = None
-    if batch and status < 300:
+    if metered.batch and status < 300:
         content_type = (
             response.get("content-type") if hasattr(response, "get") else None
         )
@@ -679,25 +749,65 @@ def meter_gmail_request(
         reasons = Counter(o.reason or str(o.status) for o in rejected)
         reason = reasons.most_common(1)[0][0] if reasons else None
         rejected_parts: Any = len(rejected)
-    elif batch and status < 300:
+    elif metered.batch and status < 300:
         reason, rejected_parts = None, "-"
     else:
         reason = error_reason(content) if status >= 400 else None
-        rejected_parts = len(priced) if status >= 400 else 0
+        rejected_parts = len(metered.priced) if status >= 400 else 0
 
     logger.info(
-        f"{LOG_PREFIX} {fields} status={status} reason={_token(reason)} "
-        f"rejected_parts={rejected_parts} {tail}"
+        f"{LOG_PREFIX} {metered.fields} status={status} reason={_token(reason)} "
+        f"rejected_parts={rejected_parts} {_tail(metered)}"
     )
     if outcomes and rejected_parts:
         statuses = Counter(str(o.status) for o in outcomes)
         part_reasons = Counter(o.reason or "-" for o in outcomes if o.status >= 400)
         logger.info(
-            f"{PARTS_LOG_PREFIX} user={_token(user_key)} "
+            f"{PARTS_LOG_PREFIX} user={_token(metered.user_key)} "
             f"tool={_token(get_current_tool_name())} parts={len(outcomes)} "
             "statuses="
             + ",".join(f"{k}:{v}" for k, v in sorted(statuses.items()))
             + " reasons="
             + ",".join(f"{_token(k)}:{v}" for k, v in sorted(part_reasons.items()))
         )
+
+
+def meter_gmail_request(
+    send: Callable[[], tuple[Any, Any]],
+    *,
+    user: Optional[str],
+    http_method: str,
+    uri: str,
+    body: Any,
+) -> tuple[Any, Any]:
+    """Count, send and log one Gmail HTTP request; return ``send()``'s result.
+
+    Fails open: a fault in pricing, counting, parsing or logging is logged and
+    never changes or blocks the request.
+    """
+    if not _lenient(is_gmail_quota_meter_enabled, DEFAULT_METER_ENABLED):
+        return send()
+    try:
+        metered = _prepare(user, http_method, uri, body)
+    except Exception as exc:
+        _warn_meter_fault("pricing", exc)
+        return send()
+
+    try:
+        response, content = send()
+    except Exception as exc:
+        try:
+            logger.info(
+                f"{LOG_PREFIX} {metered.fields} status=error "
+                f"reason={_token(type(exc).__name__)} rejected_parts=- "
+                f"{_tail(metered)}"
+            )
+        except Exception as log_exc:
+            _warn_meter_fault("logging", log_exc)
+        raise
+
+    try:
+        _log_response(metered, response, content)
+    except Exception as exc:
+        _warn_meter_fault("reading the response", exc)
     return response, content
