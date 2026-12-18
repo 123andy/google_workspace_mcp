@@ -247,8 +247,8 @@ async def test_sends_are_never_retried(
 @pytest.mark.parametrize(
     ("reason", "expected", "absent"),
     [
-        ("rateLimitExceeded", "Wait a minute", "do not retry"),
-        ("dailyLimitExceeded", "do not retry", "Wait a minute"),
+        ("rateLimitExceeded", "Wait a full 60 seconds", "do not retry"),
+        ("dailyLimitExceeded", "do not retry", "Wait a full 60 seconds"),
     ],
 )
 async def test_rate_limit_message_says_whether_to_retry(
@@ -305,9 +305,17 @@ def test_error_body_shapes_are_classified(
 @pytest.mark.parametrize(
     ("body", "expected", "absent"),
     [
-        (TOP_LEVEL_REASON % "rateLimitExceeded", "Wait a minute", "do not retry"),
-        (STATUS_ONLY % 403, "Wait a minute", "do not retry"),
-        (TOP_LEVEL_REASON % "dailyLimitExceeded", "do not retry", "Wait a minute"),
+        (
+            TOP_LEVEL_REASON % "rateLimitExceeded",
+            "Wait a full 60 seconds",
+            "do not retry",
+        ),
+        (STATUS_ONLY % 403, "Wait a full 60 seconds", "do not retry"),
+        (
+            TOP_LEVEL_REASON % "dailyLimitExceeded",
+            "do not retry",
+            "Wait a full 60 seconds",
+        ),
     ],
     ids=["top-level-rate", "status-only", "top-level-daily"],
 )
@@ -353,7 +361,7 @@ async def test_rate_limited_batch_call_skips_the_sequential_fallback(
     assert len(fake_http.requests) == 1
     for message_id in ("m1", "m2", "m3"):
         assert f"Message {message_id}: <HttpError {status}" in result
-    assert "Wait a minute" in result
+    assert "Wait a full 60 seconds" in result
     assert "do not retry" not in result
 
 
@@ -372,7 +380,7 @@ async def test_rate_limited_threads_batch_skips_the_sequential_fallback(
     assert len(fake_http.requests) == 1
     assert "Thread t1: <HttpError 429" in result
     assert "Thread t2: <HttpError 429" in result
-    assert "Wait a minute" in result
+    assert "Wait a full 60 seconds" in result
 
 
 def test_rate_limit_check_tolerates_an_empty_error_body() -> None:
@@ -404,4 +412,4 @@ async def test_batch_refused_for_daily_quota_skips_the_sequential_fallback(
         assert f"Message {message_id}: <HttpError 403" in result
     assert result.count("dailyLimitExceeded") == 3
     assert "do not retry" in result
-    assert "Wait a minute" not in result
+    assert "Wait a full 60 seconds" not in result

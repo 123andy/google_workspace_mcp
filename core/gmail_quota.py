@@ -454,9 +454,9 @@ def is_exhausted_quota_error(error: Any) -> bool:
 
 
 PER_MINUTE_LIMIT_HINT = (
-    "This limit resets each minute. LLM: Wait a minute, then retry with fewer or "
-    "smaller requests (smaller page sizes, fewer IDs per call, metadata instead of "
-    "full content)."
+    "Gmail's per-user limit is a rolling 60-second window; a new minute does not "
+    "reset it. LLM: Wait a full 60 seconds before retrying, then use fewer results "
+    "per search and avoid parallel Gmail calls."
 )
 EXHAUSTED_QUOTA_HINT = (
     "This is a daily or storage quota, so retrying soon will not help. "
