@@ -473,6 +473,20 @@ def is_exhausted_quota_error(error: Any) -> bool:
     return error_reason(getattr(error, "content", None)) in EXHAUSTED_QUOTA_REASONS
 
 
+def blocks_further_requests(error: Any) -> bool:
+    """True when the next Gmail requests for this user would be refused too.
+
+    The per-minute unit limit (until the rolling window clears) or an exhausted
+    daily or storage quota. Not the concurrency limit: one request at a time
+    gets past that.
+    """
+    if is_exhausted_quota_error(error):
+        return True
+    return is_per_minute_rate_limit_error(error) and not is_concurrency_limit_error(
+        error
+    )
+
+
 PER_MINUTE_LIMIT_HINT = (
     "Gmail's per-user limit behaves like a rolling 60-second window; a new minute "
     "does not reset it. LLM: Wait a full 60 seconds before retrying, then request "

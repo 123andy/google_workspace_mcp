@@ -290,6 +290,36 @@ async def test_batch_refused_for_concurrency_falls_back_one_by_one(
     assert "HttpError" not in result
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("site", list(SITES))
+async def test_concurrency_fallback_stops_at_the_per_minute_limit(
+    monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    """No retry ladder per item, and nothing more is sent once the unit limit hits."""
+    run, before, ok_body = SITES[site]
+    service, fake_http = _gmail(
+        monkeypatch,
+        [
+            *before,
+            _json(429, CONCURRENCY_429),
+            _json(200, ok_body % "i1"),
+            _json(429, PER_MINUTE_429),
+        ],
+    )
+
+    result = await run(service)
+
+    assert len(fake_http.requests) - len(before) == 1 + 2
+    assert PER_MINUTE_LIMIT_HINT in result
+    if site == "search-headers":
+        assert result.count("Headers: not fetched (Gmail rate limit or quota)") == 4
+    elif site == "label-verify":
+        assert "Could not verify (4): i2, i3, i4, i5" in result
+    else:
+        for item_id in IDS[1:]:
+            assert f"{item_id}: <HttpError 429" in result
+
+
 @pytest.mark.parametrize(
     ("body", "concurrency", "hint"),
     [

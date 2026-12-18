@@ -134,6 +134,7 @@ from gmail.gmail_helpers import (
     build_label_color,
     decode_part_body,
     fetch_attachment_backed_bodies,
+    fetch_one_by_one,
     format_filter_apply_result,
     format_html_links,
     format_thread_label_outcomes,
@@ -144,6 +145,7 @@ from gmail.gmail_helpers import (
     read_gmail_message_page,
     send_message_once,
     sequential_fallback_ids,
+    sequential_fallback_retries,
     update_gmail_filter,
 )
 from gmail.gmail_web_mime import TextDirection
@@ -1943,15 +1945,19 @@ async def _fetch_search_result_headers(
             logger.warning(
                 f"[search_gmail_messages] Batch metadata fetch failed, falling back to sequential processing: {batch_error}"
             )
-            for mid in sequential_fallback_ids(batch_error, chunk_ids, results):
-                mid_result, msg_data, error = await _fetch_message_with_retry(
+            retries = sequential_fallback_retries(batch_error)
+            await fetch_one_by_one(
+                sequential_fallback_ids(batch_error, chunk_ids, results),
+                results,
+                lambda mid: _fetch_message_with_retry(
                     service,
                     message_id=mid,
                     message_format="metadata",
                     log_prefix="search_gmail_messages",
-                )
-                results[mid_result] = {"data": msg_data, "error": error}
-                await asyncio.sleep(GMAIL_REQUEST_DELAY)
+                    max_retries=retries,
+                ),
+                GMAIL_REQUEST_DELAY,
+            )
 
         retryable_ids = set(
             _retryable_result_ids(results, chunk_ids) if batch_completed else []
@@ -2596,16 +2602,19 @@ async def get_gmail_messages_content_batch(
             )
 
             # Process messages sequentially with small delays to prevent connection exhaustion
-            for mid in sequential_fallback_ids(batch_error, chunk_ids, results):
-                mid_result, msg_data, error = await _fetch_message_with_retry(
+            retries = sequential_fallback_retries(batch_error)
+            await fetch_one_by_one(
+                sequential_fallback_ids(batch_error, chunk_ids, results),
+                results,
+                lambda mid: _fetch_message_with_retry(
                     service,
                     message_id=mid,
                     message_format=message_format,
                     log_prefix="get_gmail_messages_content_batch",
-                )
-                results[mid_result] = {"data": msg_data, "error": error}
-                # Brief delay between requests to allow connection cleanup
-                await asyncio.sleep(GMAIL_REQUEST_DELAY)
+                    max_retries=retries,
+                ),
+                GMAIL_REQUEST_DELAY,
+            )
 
         # Sub-requests that failed with a transient error (e.g. a 5xx) inside an
         # otherwise successful batch response: re-fetch only those IDs and merge.
@@ -5036,15 +5045,18 @@ async def get_gmail_threads_content_batch(
             )
 
             # Process threads sequentially with small delays to prevent connection exhaustion
-            for tid in sequential_fallback_ids(batch_error, chunk_ids, results):
-                tid_result, thread_data, error = await _fetch_thread_with_retry(
+            retries = sequential_fallback_retries(batch_error)
+            await fetch_one_by_one(
+                sequential_fallback_ids(batch_error, chunk_ids, results),
+                results,
+                lambda tid: _fetch_thread_with_retry(
                     service,
                     thread_id=tid,
                     log_prefix="get_gmail_threads_content_batch",
-                )
-                results[tid_result] = {"data": thread_data, "error": error}
-                # Brief delay between requests to allow connection cleanup
-                await asyncio.sleep(GMAIL_REQUEST_DELAY)
+                    max_retries=retries,
+                ),
+                GMAIL_REQUEST_DELAY,
+            )
 
         # Sub-requests that failed with a transient error (e.g. a 5xx) inside an
         # otherwise successful batch response: re-fetch only those IDs and merge.
@@ -5707,9 +5719,12 @@ async def _verify_batch_label_changes(
                 f"[batch_modify_gmail_message_labels] Verification batch failed, "
                 f"falling back to sequential reads: {batch_error}"
             )
-            for mid in sequential_fallback_ids(batch_error, chunk_ids, results):
-                mid_result, data, error = await _fetch_with_retry(
-                    build_request=lambda mid=mid: (
+            retries = sequential_fallback_retries(batch_error)
+            await fetch_one_by_one(
+                sequential_fallback_ids(batch_error, chunk_ids, results),
+                results,
+                lambda mid: _fetch_with_retry(
+                    build_request=lambda: (
                         service.users()
                         .messages()
                         .get(userId="me", id=mid, format="minimal")
@@ -5717,9 +5732,10 @@ async def _verify_batch_label_changes(
                     item_id=mid,
                     item_label="message",
                     log_prefix="batch_modify_gmail_message_labels",
-                )
-                results[mid_result] = {"data": data, "error": error}
-                await asyncio.sleep(GMAIL_REQUEST_DELAY)
+                    max_retries=retries,
+                ),
+                GMAIL_REQUEST_DELAY,
+            )
 
         retryable_ids = (
             _retryable_result_ids(results, chunk_ids) if batch_completed else []
