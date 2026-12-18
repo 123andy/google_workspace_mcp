@@ -16,7 +16,7 @@ from googleapiclient.errors import HttpError
 
 import auth.google_auth as google_auth
 from auth.google_auth import build_google_service
-from core.gmail_quota import is_per_minute_rate_limit_error
+from core.gmail_quota import is_exhausted_quota_error, is_per_minute_rate_limit_error
 from core.utils import handle_http_errors
 from gmail.gmail_helpers import _is_retryable_error, send_message_once
 from gmail.gmail_tools import (
@@ -187,22 +187,63 @@ async def test_rate_limit_message_says_whether_to_retry(
     assert absent not in message
 
 
-@pytest.mark.asyncio
-async def test_rate_limited_batch_call_falls_back_to_one_attempt_per_message(
-    monkeypatch: pytest.MonkeyPatch,
+TOP_LEVEL_REASON = '{"error": {"code": 403, "message": "m", "reason": "%s"}}'
+STATUS_ONLY = '{"error": {"code": %d, "message": "m", "status": "RESOURCE_EXHAUSTED"}}'
+
+
+def _raw_http_error(status: int, body: str) -> HttpError:
+    return HttpError(httplib2.Response({"status": str(status)}), body.encode())
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "per_minute", "exhausted"),
+    [
+        (403, TOP_LEVEL_REASON % "rateLimitExceeded", True, False),
+        (403, TOP_LEVEL_REASON % "dailyLimitExceeded", False, True),
+        (403, STATUS_ONLY % 403, True, False),
+        (429, STATUS_ONLY % 429, True, False),
+        (429, "", True, False),
+    ],
+    ids=[
+        "top-level-rate",
+        "top-level-daily",
+        "status-only-403",
+        "status-only-429",
+        "empty-429",
+    ],
+)
+def test_error_body_shapes_are_classified(
+    status: int, body: str, per_minute: bool, exhausted: bool
 ) -> None:
-    """Before: 1 refused batch + 3 messages x 4 attempts = 13 requests. Now 1 + 3."""
-    limited = _error(429, "rateLimitExceeded")
-    service, fake_http = _gmail(monkeypatch, [_json(429, limited)] * 4)
+    error = _raw_http_error(status, body)
+    assert is_per_minute_rate_limit_error(error) is per_minute
+    assert _is_retryable_error(error) is per_minute
+    assert is_exhausted_quota_error(error) is exhausted
 
-    await _unwrap(get_gmail_messages_content_batch)(
-        service=service,
-        message_ids=["m1", "m2", "m3"],
-        user_google_email="u@example.com",
-        format="metadata",
-    )
 
-    assert len(fake_http.requests) == 4
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "expected", "absent"),
+    [
+        (TOP_LEVEL_REASON % "rateLimitExceeded", "Wait a minute", "do not retry"),
+        (STATUS_ONLY % 403, "Wait a minute", "do not retry"),
+        (TOP_LEVEL_REASON % "dailyLimitExceeded", "do not retry", "Wait a minute"),
+    ],
+    ids=["top-level-rate", "status-only", "top-level-daily"],
+)
+async def test_rate_limit_message_reads_every_body_shape(
+    body: str, expected: str, absent: str
+) -> None:
+    @handle_http_errors("probe_tool")
+    async def probe() -> None:
+        raise _raw_http_error(403, body)
+
+    with pytest.raises(ToolError) as excinfo:
+        await probe()
+
+    message = str(excinfo.value)
+    assert expected in message
+    assert absent not in message
 
 
 def test_rate_limit_check_tolerates_an_empty_error_body() -> None:

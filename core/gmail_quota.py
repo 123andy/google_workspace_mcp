@@ -352,6 +352,8 @@ def error_reason(content: Any) -> Optional[str]:
     error = payload.get("error") if isinstance(payload, dict) else None
     if not isinstance(error, dict):
         return None
+    if isinstance(error.get("reason"), str):
+        return error["reason"]
     for key in ("errors", "details"):
         items = error.get(key)
         if not isinstance(items, list):
@@ -423,8 +425,10 @@ EXHAUSTED_QUOTA_REASONS = frozenset(
 def is_per_minute_rate_limit_error(error: Any) -> bool:
     """True for an HttpError that a retry after a short wait can fix.
 
-    A 429, or a 403 whose reason is a per-minute rate limit. Daily and storage
-    quota errors are not: retrying them only spends more of the minute's units.
+    A 429, or a 403 whose reason is a per-minute rate limit. A 403 with only
+    ``RESOURCE_EXHAUSTED`` (no reason) counts too: Google sends that status for
+    ordinary per-minute limits as well. Daily and storage quota errors are not:
+    retrying them only spends more of the minute's units.
     """
     status = getattr(getattr(error, "resp", None), "status", None)
     try:
@@ -436,7 +440,9 @@ def is_per_minute_rate_limit_error(error: Any) -> bool:
         return False
     if status == 429:
         return True
-    return status == 403 and reason in PER_MINUTE_RATE_LIMIT_REASONS
+    return status == 403 and (
+        reason in PER_MINUTE_RATE_LIMIT_REASONS or reason == "RESOURCE_EXHAUSTED"
+    )
 
 
 def is_exhausted_quota_error(error: Any) -> bool:
