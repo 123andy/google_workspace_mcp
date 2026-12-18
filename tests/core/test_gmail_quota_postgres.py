@@ -109,3 +109,12 @@ def test_worker_threads_count_through_the_server_loop() -> None:
         loop.call_soon_threadsafe(loop.stop)
         runner.join()
         loop.close()
+
+
+@pytest.mark.asyncio
+async def test_add_creates_the_table_when_startup_could_not(replicas) -> None:
+    store = replicas[0]
+    await store._pool.execute(f"DROP TABLE IF EXISTS {_COUNTER_TABLE}")
+
+    assert await store.add_minute_units(_COUNTER_TABLE, "a@example.com", 7) == 7
+    assert await store.add_minute_units(_COUNTER_TABLE, "a@example.com", 3) == 10

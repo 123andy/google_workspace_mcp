@@ -216,14 +216,22 @@ class SweepingPostgreSQLStore(PostgreSQLStore):
         """
         _validate_identifier(table)
         await self.setup()
-        total = await self._initialized_pool.fetchval(
+        statement = (
             f"INSERT INTO {table} AS t (subject, minute, units) "  # noqa: S608 - identifier validated
             "VALUES ($1, date_trunc('minute', now()), $2) "
             "ON CONFLICT (subject, minute) DO UPDATE SET units = t.units + EXCLUDED.units "
-            "RETURNING units",
-            subject,
-            int(units),
+            "RETURNING units"
         )
+        try:
+            total = await self._initialized_pool.fetchval(
+                statement, subject, int(units)
+            )
+        except asyncpg.exceptions.UndefinedTableError:
+            # Startup could not create it (database down then): create it now.
+            await self.ensure_minute_counter_table(table)
+            total = await self._initialized_pool.fetchval(
+                statement, subject, int(units)
+            )
         self._maybe_sweep_counter(table)
         return int(total)
 
