@@ -211,3 +211,25 @@ def test_rate_limit_check_tolerates_an_empty_error_body() -> None:
     error = HttpError(httplib2.Response({"status": "403"}), b"")
     error.content = None
     assert _is_rate_limit_or_quota_error(error) is False
+
+
+@pytest.mark.asyncio
+async def test_batch_refused_for_daily_quota_skips_the_sequential_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every item would fail too, and each failure costs units: one request total."""
+    service, fake_http = _gmail(
+        monkeypatch, [_json(403, _error(403, "dailyLimitExceeded"))]
+    )
+
+    result = await _unwrap(get_gmail_messages_content_batch)(
+        service=service,
+        message_ids=["m1", "m2", "m3"],
+        user_google_email="u@example.com",
+        format="metadata",
+    )
+
+    assert len(fake_http.requests) == 1
+    for message_id in ("m1", "m2", "m3"):
+        assert f"Message {message_id}: <HttpError 403" in result
+    assert result.count("dailyLimitExceeded") == 3

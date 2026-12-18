@@ -439,6 +439,14 @@ def is_per_minute_rate_limit_error(error: Any) -> bool:
     return status == 403 and reason in PER_MINUTE_RATE_LIMIT_REASONS
 
 
+def is_exhausted_quota_error(error: Any) -> bool:
+    """True for an HttpError from a daily or storage quota: no retry can succeed."""
+    status = getattr(getattr(error, "resp", None), "status", None)
+    if str(status) not in ("403", "429"):
+        return False
+    return error_reason(getattr(error, "content", None)) in EXHAUSTED_QUOTA_REASONS
+
+
 # --- Per-user per-minute counter -------------------------------------------------------
 
 

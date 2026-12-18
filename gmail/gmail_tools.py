@@ -80,7 +80,6 @@ from gmail.gmail_limits import (
 )
 from gmail.gmail_helpers import (
     BATCH_PART_REFETCH_RETRIES,
-    sequential_fallback_retries,
     DRAFT_LIST_DEFAULT_PAGE_SIZE,
     DRAFT_LIST_MAX_PAGE_SIZE,
     FILTER_APPLY_DEFAULT_MAX_MESSAGES,
@@ -132,6 +131,8 @@ from gmail.gmail_helpers import (
     modify_gmail_thread_labels,
     read_gmail_message_page,
     send_message_once,
+    sequential_fallback_ids,
+    sequential_fallback_retries,
     update_gmail_filter,
 )
 from gmail.gmail_web_mime import TextDirection
@@ -1927,7 +1928,7 @@ async def _fetch_search_result_headers(
             logger.warning(
                 f"[search_gmail_messages] Batch metadata fetch failed, falling back to sequential processing: {batch_error}"
             )
-            for mid in chunk_ids:
+            for mid in sequential_fallback_ids(batch_error, chunk_ids, results):
                 mid_result, msg_data, error = await _fetch_message_with_retry(
                     service,
                     message_id=mid,
@@ -2564,7 +2565,7 @@ async def get_gmail_messages_content_batch(
             )
 
             # Process messages sequentially with small delays to prevent connection exhaustion
-            for mid in chunk_ids:
+            for mid in sequential_fallback_ids(batch_error, chunk_ids, results):
                 mid_result, msg_data, error = await _fetch_message_with_retry(
                     service,
                     message_id=mid,
@@ -5000,7 +5001,7 @@ async def get_gmail_threads_content_batch(
             )
 
             # Process threads sequentially with small delays to prevent connection exhaustion
-            for tid in chunk_ids:
+            for tid in sequential_fallback_ids(batch_error, chunk_ids, results):
                 tid_result, thread_data, error = await _fetch_thread_with_retry(
                     service,
                     thread_id=tid,
@@ -5666,7 +5667,7 @@ async def _verify_batch_label_changes(
                 f"[batch_modify_gmail_message_labels] Verification batch failed, "
                 f"falling back to sequential reads: {batch_error}"
             )
-            for mid in chunk_ids:
+            for mid in sequential_fallback_ids(batch_error, chunk_ids, results):
                 mid_result, data, error = await _fetch_with_retry(
                     build_request=lambda mid=mid: (
                         service.users()

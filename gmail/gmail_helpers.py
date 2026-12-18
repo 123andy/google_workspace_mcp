@@ -45,7 +45,10 @@ from core.file_limits import (
     ensure_within_file_size_limit,
     get_max_file_bytes,
 )
-from core.gmail_quota import is_per_minute_rate_limit_error
+from core.gmail_quota import (
+    is_exhausted_quota_error,
+    is_per_minute_rate_limit_error,
+)
 from core.utils import GOOGLE_API_WRITE_RETRIES, UserInputError
 from gmail.gmail_web_mime import (
     TextDirection,
@@ -90,6 +93,24 @@ def sequential_fallback_retries(batch_error: BaseException) -> int:
     if is_per_minute_rate_limit_error(batch_error):
         return BATCH_PART_REFETCH_RETRIES
     return DEFAULT_FETCH_RETRIES
+
+
+def sequential_fallback_ids(
+    batch_error: BaseException,
+    item_ids: Iterable[str],
+    results: Dict[str, Dict[str, Any]],
+) -> List[str]:
+    """IDs to fetch one by one after a whole batch call failed.
+
+    None when the batch hit a daily or storage quota: every item would fail
+    too, and each failed request still costs units. Those items get the batch
+    error as their result instead.
+    """
+    if is_exhausted_quota_error(batch_error):
+        for item_id in item_ids:
+            results[item_id] = {"data": None, "error": batch_error}
+        return []
+    return list(item_ids)
 
 
 RAW_BODY_TRUNCATE_LIMIT = 20000
