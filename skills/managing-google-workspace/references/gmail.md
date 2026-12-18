@@ -268,6 +268,7 @@ Create, delete, update, or apply a filter. Update recreates the filter (Gmail ha
 
 ### Batch Operations
 - `get_gmail_messages_content_batch` takes at most 25 IDs per call and `get_gmail_threads_content_batch` at most 10 (server settings); pass more and the output lists the IDs left to request. Every Gmail read spends the user's per-minute quota, so prefer `format="metadata"` and small batches when bodies are not needed.
+- The per-user quota is a rolling 60-second window. After a rate-limit error, wait a full 60 seconds (a new clock minute does not reset it), then use fewer results per search and avoid parallel Gmail calls. Items refused this way are reported with their error, not retried.
 - `batch_modify_gmail_message_labels` sends `message_ids` in one Gmail call, which accepts up to 1000 ids; split larger sets across calls.
 
 ### Label IDs
