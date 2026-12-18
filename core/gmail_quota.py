@@ -453,6 +453,26 @@ def is_exhausted_quota_error(error: Any) -> bool:
     return error_reason(getattr(error, "content", None)) in EXHAUSTED_QUOTA_REASONS
 
 
+PER_MINUTE_LIMIT_HINT = (
+    "This limit resets each minute. LLM: Wait a minute, then retry with fewer or "
+    "smaller requests (smaller page sizes, fewer IDs per call, metadata instead of "
+    "full content)."
+)
+EXHAUSTED_QUOTA_HINT = (
+    "This is a daily or storage quota, so retrying soon will not help. "
+    "LLM: Tell the user; do not retry."
+)
+
+
+def quota_error_hint(error: Any) -> Optional[str]:
+    """What an agent should do about a rate-limit or quota error; None for others."""
+    if is_per_minute_rate_limit_error(error):
+        return PER_MINUTE_LIMIT_HINT
+    if is_exhausted_quota_error(error):
+        return EXHAUSTED_QUOTA_HINT
+    return None
+
+
 # --- Per-user per-minute counter -------------------------------------------------------
 
 

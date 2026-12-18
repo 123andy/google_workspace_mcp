@@ -22,6 +22,7 @@ from gmail.gmail_helpers import _is_retryable_error, send_message_once
 from gmail.gmail_tools import (
     _fetch_message_with_retry,
     get_gmail_messages_content_batch,
+    get_gmail_threads_content_batch,
 )
 from tests.auth.test_gmail_metering_transport import (
     FakeCredentials,
@@ -246,6 +247,55 @@ async def test_rate_limit_message_reads_every_body_shape(
     assert absent not in message
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (429, _error(429, "rateLimitExceeded")),
+        (403, TOP_LEVEL_REASON % "rateLimitExceeded"),
+        (403, STATUS_ONLY % 403),
+        (429, STATUS_ONLY % 429),
+    ],
+    ids=["reason-429", "top-level-403", "status-only-403", "status-only-429"],
+)
+async def test_rate_limited_batch_call_skips_the_sequential_fallback(
+    monkeypatch: pytest.MonkeyPatch, status: int, body: str
+) -> None:
+    """Before: 1 refused batch + 3 messages one by one. Now 1 request in all."""
+    service, fake_http = _gmail(monkeypatch, [_json(status, body)])
+
+    result = await _unwrap(get_gmail_messages_content_batch)(
+        service=service,
+        message_ids=["m1", "m2", "m3"],
+        user_google_email="u@example.com",
+        format="metadata",
+    )
+
+    assert len(fake_http.requests) == 1
+    for message_id in ("m1", "m2", "m3"):
+        assert f"Message {message_id}: <HttpError {status}" in result
+    assert "Wait a minute" in result
+    assert "do not retry" not in result
+
+
+@pytest.mark.asyncio
+async def test_rate_limited_threads_batch_skips_the_sequential_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, fake_http = _gmail(monkeypatch, [_json(429, STATUS_ONLY % 429)])
+
+    result = await _unwrap(get_gmail_threads_content_batch)(
+        service=service,
+        thread_ids=["t1", "t2"],
+        user_google_email="u@example.com",
+    )
+
+    assert len(fake_http.requests) == 1
+    assert "Thread t1: <HttpError 429" in result
+    assert "Thread t2: <HttpError 429" in result
+    assert "Wait a minute" in result
+
+
 def test_rate_limit_check_tolerates_an_empty_error_body() -> None:
     from core.utils import _is_rate_limit_or_quota_error
 
@@ -274,3 +324,5 @@ async def test_batch_refused_for_daily_quota_skips_the_sequential_fallback(
     for message_id in ("m1", "m2", "m3"):
         assert f"Message {message_id}: <HttpError 403" in result
     assert result.count("dailyLimitExceeded") == 3
+    assert "do not retry" in result
+    assert "Wait a minute" not in result

@@ -46,8 +46,10 @@ from core.file_limits import (
     get_max_file_bytes,
 )
 from core.gmail_quota import (
+    EXHAUSTED_QUOTA_HINT,
     is_exhausted_quota_error,
     is_per_minute_rate_limit_error,
+    quota_error_hint,
 )
 from core.utils import GOOGLE_API_WRITE_RETRIES, UserInputError
 from gmail.gmail_web_mime import (
@@ -80,19 +82,6 @@ GMAIL_REQUEST_DELAY = 0.1
 # each: that re-fetch is the only retry batch traffic gets, so the inner fetch
 # must not run its own backoff ladder on top.
 BATCH_PART_REFETCH_RETRIES = 0
-DEFAULT_FETCH_RETRIES = 3
-
-
-def sequential_fallback_retries(batch_error: BaseException) -> int:
-    """Retries per item when a whole batch call failed and items go one by one.
-
-    If the batch was refused for a per-minute rate limit, each item gets one
-    attempt: a retry ladder per item would send several times the batch's
-    requests into a limit that is already exceeded.
-    """
-    if is_per_minute_rate_limit_error(batch_error):
-        return BATCH_PART_REFETCH_RETRIES
-    return DEFAULT_FETCH_RETRIES
 
 
 def sequential_fallback_ids(
@@ -102,15 +91,31 @@ def sequential_fallback_ids(
 ) -> List[str]:
     """IDs to fetch one by one after a whole batch call failed.
 
-    None when the batch hit a daily or storage quota: every item would fail
-    too, and each failed request still costs units. Those items get the batch
-    error as their result instead.
+    None when the batch was refused for a rate limit or an exhausted quota:
+    an immediate request per item would hit the same limit, and each failed
+    request still costs units. Those items get the batch error as their result
+    instead, which tells the caller whether to wait a minute or stop.
     """
-    if is_exhausted_quota_error(batch_error):
+    if is_per_minute_rate_limit_error(batch_error) or is_exhausted_quota_error(
+        batch_error
+    ):
         for item_id in item_ids:
             results[item_id] = {"data": None, "error": batch_error}
         return []
     return list(item_ids)
+
+
+def quota_failure_note(errors: Iterable[Any]) -> Optional[str]:
+    """One note for items that failed on a Gmail rate limit or quota, or None.
+
+    A daily or storage quota outranks a per-minute limit: waiting will not help.
+    """
+    hints = {quota_error_hint(error) for error in errors}
+    hints.discard(None)
+    if not hints:
+        return None
+    hint = EXHAUSTED_QUOTA_HINT if EXHAUSTED_QUOTA_HINT in hints else hints.pop()
+    return f"Some items failed because of a Gmail rate limit or quota. {hint}"
 
 
 RAW_BODY_TRUNCATE_LIMIT = 20000
