@@ -63,15 +63,14 @@ class FakeGlideClient(BaseClient):
         await self._command()
         return sum(self.data.pop(key, None) is not None for key in keys)
 
-    async def incrby(self, key, amount):
+    async def invoke_script(self, script, keys=None, args=None):
+        # The one script the store runs: INCRBY then EXPIRE, atomically.
         await self._command()
-        self.data[key] = int(self.data.get(key, 0)) + amount
+        self.scripts = getattr(self, "scripts", 0) + 1
+        key, (amount, ttl) = keys[0], args
+        self.data[key] = int(self.data.get(key, 0)) + int(amount)
+        self.expiries = {**getattr(self, "expiries", {}), key: int(ttl)}
         return self.data[key]
-
-    async def expire(self, key, seconds):
-        await self._command()
-        self.expiries = {**getattr(self, "expiries", {}), key: seconds}
-        return True
 
     async def close(self):
         self.closed = True
@@ -375,13 +374,19 @@ def test_glide_log_level_follows_python_logging(monkeypatch, python_level, expec
 
 
 @pytest.mark.asyncio
-async def test_increment_with_expiry_counts_and_reconnects(monkeypatch):
+async def test_increment_with_expiry_is_one_script_and_never_retried(monkeypatch):
     factory = ClientFactory()
     store = _store(monkeypatch, factory)
 
     assert await store.increment_with_expiry("units:a", 60, 120) == 60
-    factory.created[0].failures.append(ClosingError("connection closed by peer"))
-    assert await store.increment_with_expiry("units:a", 20, 120) == 80
+    assert factory.created[0].scripts == 1
+    assert factory.created[0].expiries == {"units:a": 120}
 
+    # A dropped connection raises instead of re-running (which could double-count),
+    # and the next call goes out on a fresh connection.
+    factory.created[0].failures.append(ClosingError("connection closed by peer"))
+    with pytest.raises(ClosingError):
+        await store.increment_with_expiry("units:a", 20, 120)
     assert len(factory.created) == 2
-    assert factory.created[1].expiries == {"units:a": 120}
+    assert await store.increment_with_expiry("units:a", 20, 120) == 80
+    assert factory.created[1].scripts == 1
