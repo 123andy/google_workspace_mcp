@@ -63,6 +63,16 @@ class FakeGlideClient(BaseClient):
         await self._command()
         return sum(self.data.pop(key, None) is not None for key in keys)
 
+    async def incrby(self, key, amount):
+        await self._command()
+        self.data[key] = int(self.data.get(key, 0)) + amount
+        return self.data[key]
+
+    async def expire(self, key, seconds):
+        await self._command()
+        self.expiries = {**getattr(self, "expiries", {}), key: seconds}
+        return True
+
     async def close(self):
         self.closed = True
 
@@ -362,3 +372,16 @@ def test_glide_log_level_follows_python_logging(monkeypatch, python_level, expec
     configure_glide_logging()
 
     assert levels == [getattr(valkey_storage.LogLevel, expected)]
+
+
+@pytest.mark.asyncio
+async def test_increment_with_expiry_counts_and_reconnects(monkeypatch):
+    factory = ClientFactory()
+    store = _store(monkeypatch, factory)
+
+    assert await store.increment_with_expiry("units:a", 60, 120) == 60
+    factory.created[0].failures.append(ClosingError("connection closed by peer"))
+    assert await store.increment_with_expiry("units:a", 20, 120) == 80
+
+    assert len(factory.created) == 2
+    assert factory.created[1].expiries == {"units:a": 120}
