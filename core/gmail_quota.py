@@ -455,6 +455,7 @@ def is_concurrency_limit_error(error: Any) -> bool:
     unit limit, so only the message tells them apart ("Too many concurrent
     requests for user" against "Quota exceeded for quota metric ... per
     minute per user"). One request on its own, moments later, usually succeeds.
+    A daily or storage quota reason wins over the message.
     """
     status = getattr(getattr(error, "resp", None), "status", None)
     if str(status) not in ("403", "429"):
@@ -462,7 +463,9 @@ def is_concurrency_limit_error(error: Any) -> bool:
     content = getattr(error, "content", None)
     if isinstance(content, (bytes, bytearray)):
         content = content.decode("utf-8", errors="replace")
-    return isinstance(content, str) and CONCURRENCY_LIMIT_MESSAGE in content.lower()
+    if not isinstance(content, str) or CONCURRENCY_LIMIT_MESSAGE not in content.lower():
+        return False
+    return not is_exhausted_quota_error(error)
 
 
 def is_exhausted_quota_error(error: Any) -> bool:

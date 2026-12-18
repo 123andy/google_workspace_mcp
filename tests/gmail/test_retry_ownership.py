@@ -19,6 +19,7 @@ import auth.google_auth as google_auth
 from auth.google_auth import build_google_service
 from core.gmail_quota import (
     CONCURRENCY_LIMIT_HINT,
+    EXHAUSTED_QUOTA_HINT,
     PER_MINUTE_LIMIT_HINT,
     is_concurrency_limit_error,
     is_exhausted_quota_error,
@@ -318,6 +319,15 @@ async def test_concurrency_fallback_stops_at_the_per_minute_limit(
     else:
         for item_id in IDS[1:]:
             assert f"{item_id}: <HttpError 429" in result
+
+
+def test_daily_quota_mentioning_concurrency_is_not_a_concurrency_error() -> None:
+    body = _google_error(429, "Too many concurrent requests for user.").replace(
+        "rateLimitExceeded", "dailyLimitExceeded"
+    )
+    error = _raw_http_error(429, body)
+    assert is_concurrency_limit_error(error) is False
+    assert quota_error_hint(error) == EXHAUSTED_QUOTA_HINT
 
 
 @pytest.mark.parametrize(
