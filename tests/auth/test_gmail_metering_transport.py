@@ -321,3 +321,148 @@ def test_service_keeps_credentials_and_pools_only_the_raw_connection() -> None:
     assert second._http.http is raw
     assert second._http.principal_email == "b@example.com"
     assert second._http is not first._http
+
+
+class _LoopThread:
+    def __init__(self) -> None:
+        import asyncio
+        import threading
+
+        self.loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self._thread.join()
+        self.loop.close()
+
+
+def test_counter_round_trip_overlaps_the_gmail_request(
+    monkeypatch: pytest.MonkeyPatch, meter_lines
+) -> None:
+    """The counter only answers once the request is on the wire: if the meter
+    waited for the counter before sending, this would time out (``-``)."""
+    import asyncio
+    import threading
+
+    sent = threading.Event()
+
+    class WaitsForSend:
+        name = "fake"
+
+        async def prepare(self) -> None:
+            return None
+
+        async def add(self, user: str, units: int) -> int:
+            while not sent.is_set():
+                await asyncio.sleep(0.005)
+            return units
+
+    runner = _LoopThread()
+    try:
+        gq.set_gmail_unit_counter(
+            gq.GmailUnitCounter(WaitsForSend(), runner.loop, timeout=0.5)
+        )
+        service, fake_http, _ = _gmail(monkeypatch, [_json(200)])
+        original = fake_http.request
+
+        def request(*args: Any, **kwargs: Any) -> Any:
+            sent.set()
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(fake_http, "request", request)
+        service.users().labels().list(userId="me").execute()
+    finally:
+        runner.close()
+
+    [line] = meter_lines()
+    assert _fields(line)["minute_units"] == "1"
+
+
+def test_slow_counter_logs_dash_and_does_not_hold_the_request(
+    monkeypatch: pytest.MonkeyPatch, meter_lines
+) -> None:
+    import asyncio
+    import time
+
+    class Stuck:
+        name = "fake"
+
+        async def prepare(self) -> None:
+            return None
+
+        async def add(self, user: str, units: int) -> int:
+            await asyncio.sleep(30)
+            return units
+
+    runner = _LoopThread()
+    try:
+        gq.set_gmail_unit_counter(
+            gq.GmailUnitCounter(Stuck(), runner.loop, timeout=0.05)
+        )
+        service, _, _ = _gmail(monkeypatch, [_json(200)])
+        started = time.monotonic()
+        service.users().labels().list(userId="me").execute()
+        assert time.monotonic() - started < 2
+    finally:
+        runner.close()
+
+    [line] = meter_lines()
+    assert _fields(line)["minute_units"] == "-"
+
+
+def test_pricing_fault_fails_open(
+    monkeypatch: pytest.MonkeyPatch, meter_lines, caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("pricing bug")
+
+    monkeypatch.setattr(gq, "price_request", broken)
+    service, fake_http, _ = _gmail(monkeypatch, [_json(200, '{"labels": []}')])
+
+    assert service.users().labels().list(userId="me").execute() == {"labels": []}
+    assert len(fake_http.requests) == 1
+    assert any(
+        "metering failed while pricing" in r.getMessage() for r in caplog.records
+    )
+
+
+def test_response_parsing_fault_fails_open(
+    monkeypatch: pytest.MonkeyPatch, meter_lines, caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("parser bug")
+
+    monkeypatch.setattr(gq, "error_reason", broken)
+    service, _, _ = _gmail(monkeypatch, [_json(404, _error(404, "notFound"))])
+
+    with pytest.raises(Exception) as excinfo:
+        service.users().messages().get(userId="me", id="m1").execute()
+
+    assert "404" in str(excinfo.value)  # googleapiclient's own HttpError, untouched
+    assert any(
+        "metering failed while reading the response" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_malformed_error_bodies_do_not_raise() -> None:
+    assert gq.error_reason(b'{"error":{"errors":5}}') is None
+    assert gq.error_reason(b'{"error":{"errors":[5],"details":"x"}}') is None
+
+
+def test_one_unreadable_batch_part_keeps_the_others() -> None:
+    content = (
+        "--b\r\nContent-Type: application/http\r\n\r\n"
+        "HTTP/1.1 429 X\r\nContent-Type: application/json\r\n\r\n"
+        f"{_error(429, 'rateLimitExceeded')}\r\n"
+        "--b\r\nContent-Type: application/http\r\n\r\n"
+        "garbage-without-a-status\r\n"
+        "--b--\r\n"
+    )
+    outcomes = gq.parse_batch_response("multipart/mixed; boundary=b", content)
+    assert outcomes == [
+        gq.PartOutcome(429, "rateLimitExceeded"),
+        gq.PartOutcome(0, None),
+    ]
