@@ -118,3 +118,37 @@ async def test_add_creates_the_table_when_startup_could_not(replicas) -> None:
 
     assert await store.add_minute_units(_COUNTER_TABLE, "a@example.com", 7) == 7
     assert await store.add_minute_units(_COUNTER_TABLE, "a@example.com", 3) == 10
+
+
+@pytest.mark.asyncio
+async def test_replicas_racing_to_create_the_table_all_count(replicas) -> None:
+    """Fresh database, several replicas' first adds at once: none may fail."""
+    await replicas[0]._pool.execute(f"DROP TABLE IF EXISTS {_COUNTER_TABLE}")
+    extra = [
+        SweepingPostgreSQLStore(
+            url=TEST_DSN, table_name=_KV_TABLE, pool_min_size=1, pool_max_size=2
+        )
+        for _ in range(6)
+    ]
+    for store in extra:
+        await store.setup()
+    try:
+        stores = replicas + extra
+        for _ in range(5):
+            await stores[0]._pool.execute(f"DROP TABLE IF EXISTS {_COUNTER_TABLE}")
+            results = await asyncio.gather(
+                *(
+                    store.ensure_minute_counter_table(_COUNTER_TABLE)
+                    for store in stores
+                ),
+                *(
+                    store.add_minute_units(_COUNTER_TABLE, "r@example.com", 1)
+                    for store in stores
+                ),
+            )
+            assert sorted(r for r in results if r is not None) == list(
+                range(1, len(stores) + 1)
+            )
+    finally:
+        for store in extra:
+            await store.close()

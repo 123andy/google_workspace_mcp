@@ -319,3 +319,48 @@ async def test_start_rejects_invalid_settings(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv(gq.UNITS_PER_MINUTE_ENV, "lots")
     with pytest.raises(ValueError):
         await gq.start_gmail_quota_meter()
+
+
+class _RacingPool:
+    """A pool where the table is missing and another replica creates it first."""
+
+    def __init__(self, create_error: type[BaseException]) -> None:
+        self.create_error = create_error
+        self.inserts = 0
+        self.creates = 0
+
+    async def execute(self, statement: str, *args: object) -> str:
+        assert statement.startswith("CREATE TABLE IF NOT EXISTS")
+        self.creates += 1
+        raise self.create_error("duplicate key value violates unique constraint")
+
+    async def fetchval(self, statement: str, *args: object) -> int:
+        import asyncpg
+
+        self.inserts += 1
+        if self.inserts == 1:
+            raise asyncpg.exceptions.UndefinedTableError("relation does not exist")
+        return 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_name", ["UniqueViolationError", "DuplicateTableError"])
+async def test_counter_table_created_concurrently_by_another_replica(
+    monkeypatch: pytest.MonkeyPatch, error_name: str
+) -> None:
+    asyncpg = pytest.importorskip("asyncpg")
+    from core.storage_postgres import SweepingPostgreSQLStore
+
+    store = SweepingPostgreSQLStore(
+        url="postgresql://unused/db", table_name="kv", sweep_interval_seconds=0
+    )
+    pool = _RacingPool(getattr(asyncpg.exceptions, error_name))
+
+    async def no_setup() -> None:
+        return None
+
+    monkeypatch.setattr(store, "setup", no_setup)
+    monkeypatch.setattr(store, "_pool", pool)
+
+    assert await store.add_minute_units("units", "a@example.com", 7) == 7
+    assert (pool.creates, pool.inserts) == (1, 2)
