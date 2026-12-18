@@ -202,11 +202,19 @@ class SweepingPostgreSQLStore(PostgreSQLStore):
         """Create ``table`` for ``add_minute_units`` if it does not exist."""
         _validate_identifier(table)
         await self.setup()
-        await self._initialized_pool.execute(
-            f"CREATE TABLE IF NOT EXISTS {table} ("  # noqa: S608 - identifier validated
-            "subject TEXT NOT NULL, minute TIMESTAMPTZ NOT NULL, "
-            "units BIGINT NOT NULL, PRIMARY KEY (subject, minute))"
-        )
+        try:
+            await self._initialized_pool.execute(
+                f"CREATE TABLE IF NOT EXISTS {table} ("  # noqa: S608 - identifier validated
+                "subject TEXT NOT NULL, minute TIMESTAMPTZ NOT NULL, "
+                "units BIGINT NOT NULL, PRIMARY KEY (subject, minute))"
+            )
+        except (
+            asyncpg.exceptions.UniqueViolationError,
+            asyncpg.exceptions.DuplicateTableError,
+        ):
+            # Another replica created it at the same moment: IF NOT EXISTS is
+            # not atomic in Postgres's catalog. The table exists either way.
+            pass
 
     async def add_minute_units(self, table: str, subject: str, units: int) -> int:
         """Add ``units`` to ``subject``'s count for the current minute; return the total.
