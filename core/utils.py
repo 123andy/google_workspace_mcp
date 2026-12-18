@@ -34,6 +34,7 @@ from auth.oauth_config import (
     is_stateless_mode,
 )
 from .file_limits import get_max_office_xml_bytes
+from .gmail_quota import is_per_minute_rate_limit_error
 
 logger = logging.getLogger(__name__)
 
@@ -1370,10 +1371,22 @@ def handle_http_errors(
                             f"Script API', wait a minute, and retry."
                         )
                     elif _is_rate_limit_or_quota_error(error):
+                        if is_per_minute_rate_limit_error(error):
+                            hint = (
+                                "This limit resets each minute. LLM: Wait a minute, "
+                                "then retry with fewer or smaller requests (smaller "
+                                "page sizes, fewer IDs per call, metadata instead of "
+                                "full content)."
+                            )
+                        else:
+                            hint = (
+                                "This is a daily or storage quota, so retrying soon "
+                                "will not help. LLM: Tell the user; do not retry."
+                            )
                         message = (
                             f"API error in {tool_name}: {error_summary}. "
                             "Google API rate limit or quota exceeded (not an authentication failure). "
-                            "LLM: Retry later with fewer concurrent requests."
+                            f"{hint}"
                         )
                     elif error.resp.status in [401, 403]:
                         # Authentication/authorization errors

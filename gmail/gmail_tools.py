@@ -68,6 +68,7 @@ from auth.scopes import (
     has_required_scopes,
 )
 from gmail.gmail_helpers import (
+    BATCH_PART_REFETCH_RETRIES,
     DRAFT_LIST_DEFAULT_PAGE_SIZE,
     DRAFT_LIST_MAX_PAGE_SIZE,
     FILTER_APPLY_DEFAULT_MAX_MESSAGES,
@@ -1878,12 +1879,14 @@ async def _fetch_search_result_headers(
     Uses the Gmail batch HTTP endpoint (one request per
     GMAIL_SEARCH_HEADER_BATCH_SIZE chunk, with a delay between chunks),
     falling back to sequential fetches with a delay if the batch API fails.
-    Messages that fail inside a batch (typically transient per-user
-    concurrency 429s) are retried sequentially afterwards. A message that
-    still cannot be fetched maps to None so the caller can degrade that row
-    instead of failing the whole search.
+    Messages that fail inside a batch with a retryable error (typically
+    transient per-user concurrency 429s) or return unreadable metadata are
+    re-fetched once each afterwards; the sequential fallback has already run
+    its own retries. A message that still cannot be fetched maps to None so
+    the caller can degrade that row instead of failing the whole search.
     """
     headers_by_id: Dict[str, Optional[Dict[str, str]]] = {}
+    refetch_ids: List[str] = []
 
     for chunk_start in range(0, len(message_ids), GMAIL_SEARCH_HEADER_BATCH_SIZE):
         if chunk_start:
@@ -1896,6 +1899,7 @@ async def _fetch_search_result_headers(
         def _batch_callback(request_id, response, exception):
             results[request_id] = {"data": response, "error": exception}
 
+        batch_completed = False
         try:
             batch = service.new_batch_http_request(callback=_batch_callback)
             for mid in chunk_ids:
@@ -1906,6 +1910,7 @@ async def _fetch_search_result_headers(
                     request_id=mid,
                 )
             await asyncio.to_thread(batch.execute)
+            batch_completed = True
         except Exception as batch_error:
             logger.warning(
                 f"[search_gmail_messages] Batch metadata fetch failed, falling back to sequential processing: {batch_error}"
@@ -1920,14 +1925,19 @@ async def _fetch_search_result_headers(
                 results[mid_result] = {"data": msg_data, "error": error}
                 await asyncio.sleep(GMAIL_REQUEST_DELAY)
 
+        retryable_ids = set(
+            _retryable_result_ids(results, chunk_ids) if batch_completed else []
+        )
         for mid in chunk_ids:
             entry = results.get(mid, {"data": None, "error": "No result"})
             if entry["error"] or not entry["data"]:
                 if entry["error"]:
                     logger.debug(
-                        f"[search_gmail_messages] Metadata fetch failed for message {mid}, will retry: {entry['error']}"
+                        f"[search_gmail_messages] Metadata fetch failed for message {mid}: {entry['error']}"
                     )
                 headers_by_id[mid] = None
+                if mid in retryable_ids:
+                    refetch_ids.append(mid)
             else:
                 try:
                     headers_by_id[mid] = _extract_search_metadata(entry["data"])
@@ -1936,21 +1946,23 @@ async def _fetch_search_result_headers(
                         f"[search_gmail_messages] Invalid metadata for message {mid}, will retry: {exc}"
                     )
                     headers_by_id[mid] = None
+                    refetch_ids.append(mid)
 
-    # Retry failures one at a time. Batch failures are usually Gmail's
-    # per-user concurrency limit (429), which sequential requests don't hit.
-    failed_ids = [mid for mid in message_ids if headers_by_id.get(mid) is None]
-    if failed_ids:
+    # Re-fetch those once each, one at a time. Batch failures are usually
+    # Gmail's per-user concurrency limit (429), which sequential requests
+    # don't hit.
+    if refetch_ids:
         logger.info(
-            f"[search_gmail_messages] Retrying {len(failed_ids)} failed metadata fetches sequentially"
+            f"[search_gmail_messages] Retrying {len(refetch_ids)} failed metadata fetches sequentially"
         )
-        for mid in failed_ids:
+        for mid in refetch_ids:
             await asyncio.sleep(GMAIL_REQUEST_DELAY)
             _, msg_data, error = await _fetch_message_with_retry(
                 service,
                 message_id=mid,
                 message_format="metadata",
                 log_prefix="search_gmail_messages",
+                max_retries=BATCH_PART_REFETCH_RETRIES,
             )
             if msg_data and not error:
                 try:
@@ -2545,6 +2557,7 @@ async def get_gmail_messages_content_batch(
                     message_id=mid,
                     message_format=message_format,
                     log_prefix="get_gmail_messages_content_batch",
+                    max_retries=BATCH_PART_REFETCH_RETRIES,
                 )
                 results[mid_result] = {"data": msg_data, "error": error}
                 await asyncio.sleep(GMAIL_REQUEST_DELAY)
@@ -4965,6 +4978,7 @@ async def get_gmail_threads_content_batch(
                     service,
                     thread_id=tid,
                     log_prefix="get_gmail_threads_content_batch",
+                    max_retries=BATCH_PART_REFETCH_RETRIES,
                 )
                 results[tid_result] = {"data": thread_data, "error": error}
                 await asyncio.sleep(GMAIL_REQUEST_DELAY)
@@ -5627,6 +5641,7 @@ async def _verify_batch_label_changes(
                     item_id=mid,
                     item_label="message",
                     log_prefix="batch_modify_gmail_message_labels",
+                    max_retries=BATCH_PART_REFETCH_RETRIES,
                 )
                 results[mid_result] = {"data": data, "error": error}
                 await asyncio.sleep(GMAIL_REQUEST_DELAY)

@@ -45,6 +45,7 @@ from core.file_limits import (
     ensure_within_file_size_limit,
     get_max_file_bytes,
 )
+from core.gmail_quota import is_per_minute_rate_limit_error
 from core.utils import GOOGLE_API_WRITE_RETRIES, UserInputError
 from gmail.gmail_web_mime import (
     TextDirection,
@@ -72,6 +73,10 @@ logger = logging.getLogger(__name__)
 # trip Gmail's per-user concurrency limit ("Too many concurrent requests").
 GMAIL_SEARCH_HEADER_BATCH_SIZE = 10
 GMAIL_REQUEST_DELAY = 0.1
+# Batch parts that fail with a retryable error are re-fetched one by one, once
+# each: that re-fetch is the only retry batch traffic gets, so the inner fetch
+# must not run its own backoff ladder on top.
+BATCH_PART_REFETCH_RETRIES = 0
 
 RAW_BODY_TRUNCATE_LIMIT = 20000
 MAX_PAGINATED_MESSAGE_BYTES = 64 * 1024 * 1024
@@ -528,16 +533,18 @@ def _signature_fetch_tool_error(error: Exception) -> ToolExecutionError:
 def _is_retryable_error(error: Any) -> bool:
     """Whether an error is transient and safe to retry.
 
-    Covers SSL errors, HTTP 429 (rate limit), 5xx, and quota/rate-limit markers
-    in the error body. Reads are idempotent so retrying these is safe.
+    Covers SSL errors, 5xx, and per-minute rate limits (429, or 403
+    ``rateLimitExceeded``/``userRateLimitExceeded``). Daily and storage quota
+    errors are not retried: they will not clear within the backoff, and every
+    rejected request still spends the user's per-minute units.
     """
     if isinstance(error, ssl.SSLError):
         return True
     if isinstance(error, HttpError):
         status = _http_error_status(error)
-        if status is not None and (status == 429 or status >= 500):
+        if status is not None and status >= 500:
             return True
-        return _is_quota_or_rate_limit_error(error)
+        return is_per_minute_rate_limit_error(error)
     return False
 
 

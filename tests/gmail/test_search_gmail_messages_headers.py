@@ -2,7 +2,9 @@
 
 from unittest.mock import Mock
 
+import httplib2
 import pytest
+from googleapiclient.errors import HttpError
 
 from gmail.gmail_helpers import GMAIL_METADATA_HEADERS
 from gmail.gmail_tools import (
@@ -281,8 +283,9 @@ async def test_transient_batch_failure_recovers_on_retry(monkeypatch):
         request = Mock()
         calls["count"] += 1
         if calls["count"] == 1:
-            request.execute.side_effect = Exception(
-                "429 Too many concurrent requests for user."
+            request.execute.side_effect = HttpError(
+                httplib2.Response({"status": "429"}),
+                b'{"error": {"errors": [{"reason": "rateLimitExceeded"}]}}',
             )
         else:
             request.execute.return_value = _metadata_response("msg-1")
