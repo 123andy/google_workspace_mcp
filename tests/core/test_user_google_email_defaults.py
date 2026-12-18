@@ -209,10 +209,11 @@ async def test_authenticate_service_account_uses_verified_gateway_email(monkeypa
         captured["subject"] = subject
         return fake_credentials
 
-    def fake_build(service_name, service_version, credentials):
+    def fake_build(service_name, service_version, credentials, *, principal_email):
         captured["service_name"] = service_name
         captured["service_version"] = service_version
         captured["credentials"] = credentials
+        captured["principal_email"] = principal_email
         return fake_service
 
     monkeypatch.setattr(
@@ -241,6 +242,7 @@ async def test_authenticate_service_account_uses_verified_gateway_email(monkeypa
         "service_name": "gmail",
         "service_version": "v1",
         "credentials": fake_credentials,
+        "principal_email": "caller@example.com",
     }
 
 
@@ -297,7 +299,7 @@ def _patch_service_account(monkeypatch, *, allowed_domains=""):
         captured["subject"] = subject
         return fake_credentials
 
-    def fake_build(service_name, service_version, credentials):
+    def fake_build(service_name, service_version, credentials, *, principal_email):
         return fake_service
 
     monkeypatch.setattr(

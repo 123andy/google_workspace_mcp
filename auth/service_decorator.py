@@ -36,7 +36,11 @@ from auth.oauth_config import (
     is_service_account_enabled,
     is_trust_gateway_identity,
 )
-from core.context import set_fastmcp_session_id
+from core.context import (
+    reset_current_tool_name,
+    set_current_tool_name,
+    set_fastmcp_session_id,
+)
 from core.telemetry import record_authenticated_user, record_google_principal
 from auth.scopes import (
     GMAIL_READONLY_SCOPE,
@@ -370,7 +374,9 @@ async def _authenticate_service(
         credentials = _get_service_account_credentials(
             _widen_drive_scope_for_dwd(resolved_scopes, tool_name), target_email
         )
-        service = build_google_service(service_name, service_version, credentials)
+        service = build_google_service(
+            service_name, service_version, credentials, principal_email=target_email
+        )
         logger.info(
             f"[{tool_name}] Authenticated {service_name} for "
             f"{target_email} via service-account"
@@ -460,7 +466,9 @@ async def get_authenticated_google_service_oauth21(
                 f"OAuth credentials lack required scopes. Need: {required_scopes}, Have: {sorted(scopes_available)}"
             )
 
-        service = build_google_service(service_name, version, credentials)
+        service = build_google_service(
+            service_name, version, credentials, principal_email=resolved_email
+        )
         logger.info(
             f"[{tool_name}] Authenticated {service_name} for "
             f"{resolved_email} via oauth2.1"
@@ -493,7 +501,9 @@ async def get_authenticated_google_service_oauth21(
             f"OAuth 2.1 credentials lack required scopes. Need: {required_scopes}, Have: {sorted(scopes_available)}"
         )
 
-    service = build_google_service(service_name, version, credentials)
+    service = build_google_service(
+        service_name, version, credentials, principal_email=user_google_email
+    )
     logger.info(
         f"[{tool_name}] Authenticated {service_name} for "
         f"{user_google_email} via oauth2.1"
@@ -905,8 +915,12 @@ def require_google_service(
                     kwargs["user_google_email"] = user_google_email
 
                 # Prepend the fetched service object to the original arguments
-                with recycling(service):
-                    return await func(service, *args, **kwargs)
+                tool_token = set_current_tool_name(func.__name__)
+                try:
+                    with recycling(service):
+                        return await func(service, *args, **kwargs)
+                finally:
+                    reset_current_tool_name(tool_token)
             except RefreshError as e:
                 error_message = _handle_token_refresh_error(
                     e, actual_user_email, service_name
@@ -1071,7 +1085,11 @@ def require_multiple_services(service_configs: List[Dict[str, Any]]):
                         if _user_email_is_managed():
                             kwargs["user_google_email"] = user_google_email
 
-                        return await func(*args, **kwargs)
+                        tool_token = set_current_tool_name(tool_name)
+                        try:
+                            return await func(*args, **kwargs)
+                        finally:
+                            reset_current_tool_name(tool_token)
                     except RefreshError as e:
                         # Handle token refresh errors gracefully
                         error_message = _handle_token_refresh_error(

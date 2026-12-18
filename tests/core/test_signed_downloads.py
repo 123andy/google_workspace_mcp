@@ -1148,7 +1148,7 @@ class TestGmailFetchers:
         gmail.users().messages().attachments().get().execute.return_value = {
             "data": "aGVsbG8"
         }
-        monkeypatch.setattr(sd, "build", lambda *a, **k: gmail)
+        monkeypatch.setattr(sd, "build_google_service", lambda *a, **k: gmail)
 
         result = await sd._fetch_gmail_attachment(
             {"mid": "m", "aid": "a", "fn": "hi.txt", "mt": "text/plain"}, Mock()
@@ -1163,7 +1163,7 @@ class TestGmailFetchers:
     async def test_attachment_errors_become_download_errors(self, monkeypatch):
         gmail = Mock()
         gmail.users().messages().attachments().get().execute.return_value = {"data": ""}
-        monkeypatch.setattr(sd, "build", lambda *a, **k: gmail)
+        monkeypatch.setattr(sd, "build_google_service", lambda *a, **k: gmail)
         with pytest.raises(sd.SignedDownloadError):
             await sd._fetch_gmail_attachment({"mid": "m", "aid": "a"}, Mock())
         with pytest.raises(sd.SignedDownloadError):
@@ -1178,7 +1178,7 @@ class TestGmailFetchers:
         gmail.users().messages().get().execute.return_value = {
             "raw": base64.urlsafe_b64encode(raw).decode().rstrip("=")
         }
-        monkeypatch.setattr(sd, "build", lambda *a, **k: gmail)
+        monkeypatch.setattr(sd, "build_google_service", lambda *a, **k: gmail)
 
         result = await sd._fetch_gmail_message(
             {"mid": "m1", "fmt": "raw", "fn": "hi.eml"}, Mock()
@@ -1204,7 +1204,7 @@ class TestGmailFetchers:
         gmail.users().messages().attachments().get().execute.return_value = {
             "data": "aGVsbG8"  # b"hello", 5 bytes
         }
-        monkeypatch.setattr(sd, "build", lambda *a, **k: gmail)
+        monkeypatch.setattr(sd, "build_google_service", lambda *a, **k: gmail)
         monkeypatch.setenv("WORKSPACE_MCP_MAX_FILE_BYTES", "4")
         with pytest.raises(sd.SignedDownloadError, match="file size limit"):
             await sd._fetch_gmail_attachment({"mid": "m", "aid": "a"}, Mock())
@@ -1225,7 +1225,7 @@ class TestGmailFetchers:
         gmail.users().messages().get().execute.return_value = {
             "raw": base64.urlsafe_b64encode(raw).decode().rstrip("=")
         }
-        monkeypatch.setattr(sd, "build", lambda *a, **k: gmail)
+        monkeypatch.setattr(sd, "build_google_service", lambda *a, **k: gmail)
         monkeypatch.setenv("WORKSPACE_MCP_MAX_FILE_BYTES", str(len(raw) - 1))
         with pytest.raises(sd.SignedDownloadError, match="file size limit"):
             await sd._fetch_gmail_message({"mid": "m1", "fmt": "raw"}, Mock())

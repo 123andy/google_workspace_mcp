@@ -16,6 +16,7 @@ install_startup_warning_filters()
 
 from auth.auth_info_middleware import AuthInfoMiddleware
 from core.camel_case_middleware import CamelCaseArgumentsMiddleware
+from core.gmail_quota import start_gmail_quota_meter, stop_gmail_quota_meter
 from core.portable_schema_middleware import PortableSchemaMiddleware
 from core.toolset_header_middleware import ToolsetHeaderMiddleware
 from auth.google_auth import (
@@ -427,6 +428,19 @@ async def _google_api_executor(server: FastMCP):
     yield None
 
 
+@lifespan
+async def _gmail_quota_meter(server: FastMCP):
+    """Attach the Gmail quota counter to this event loop (see core.gmail_quota).
+
+    Invalid quota settings fail startup here.
+    """
+    await start_gmail_quota_meter()
+    try:
+        yield None
+    finally:
+        stop_gmail_quota_meter()
+
+
 # Custom FastMCP that adds secure middleware stack for OAuth 2.1
 class SecureFastMCP(FastMCP):
     def http_app(self, **kwargs) -> "Starlette":
@@ -552,7 +566,7 @@ server = SecureFastMCP(
     instructions=_server_instructions,
     website_url=_brand_config.brand_website_url,
     icons=_brand_icons,
-    lifespan=_freeze_startup_heap | _google_api_executor,
+    lifespan=_freeze_startup_heap | _google_api_executor | _gmail_quota_meter,
 )
 
 # Narrow tools per request with X-MCP-Toolsets / X-MCP-Tools. See

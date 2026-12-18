@@ -95,7 +95,7 @@ def _owner_patches(service):
             AsyncMock(return_value=(service, "user@example.com")),
         ),
         patch("auth.oauth21_session_store.get_oauth21_session_store", lambda: store),
-        patch.object(sd, "build", lambda *a, **k: service),
+        patch.object(sd, "build_google_service", lambda *a, **k: service),
     )
 
 

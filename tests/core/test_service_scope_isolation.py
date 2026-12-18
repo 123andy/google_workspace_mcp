@@ -35,7 +35,7 @@ async def test_missing_chat_permissions_do_not_prevent_gmail(monkeypatch, multip
     )
     built = []
 
-    def build(service_name, version, credentials):
+    def build(service_name, version, credentials, *, principal_email):
         built.append(service_name)
         return SimpleNamespace()
 

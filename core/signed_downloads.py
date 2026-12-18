@@ -42,7 +42,9 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 
+from auth.google_auth import build_google_service, recycling
 from core.config import get_transport_mode
+from core.context import reset_current_tool_name, set_current_tool_name
 from core.file_limits import (
     FileTooLargeError,
     ensure_within_file_size_limit,
@@ -58,6 +60,8 @@ except ImportError:  # private google-auth API: keep this module importable
 logger = logging.getLogger(__name__)
 
 FLAG_ENV = "WORKSPACE_MCP_SIGNED_DOWNLOAD_URLS"
+# How Gmail quota log lines attribute the requests the download route makes.
+SIGNED_DOWNLOAD_TOOL_NAME = "signed_download"
 _KEY_SALT = "workspace-mcp-signed-download"
 URL_TTL_SECONDS = 900
 # A URL must expire at least this long before the credential stops being usable.
@@ -474,17 +478,23 @@ async def _fetch_gmail_attachment(
     message_id, attachment_id = claims.get("mid"), claims.get("aid")
     if not (message_id and attachment_id):
         raise SignedDownloadError("Gmail token missing mid/aid")
-    gmail = build("gmail", "v1", credentials=credentials)
+    gmail = build_google_service(
+        "gmail", "v1", credentials, principal_email=claims.get("sub")
+    )
+    tool_token = set_current_tool_name(SIGNED_DOWNLOAD_TOOL_NAME)
     try:
-        attachment = await asyncio.to_thread(
-            gmail.users()
-            .messages()
-            .attachments()
-            .get(userId="me", messageId=message_id, id=attachment_id)
-            .execute
-        )
+        with recycling(gmail):
+            attachment = await asyncio.to_thread(
+                gmail.users()
+                .messages()
+                .attachments()
+                .get(userId="me", messageId=message_id, id=attachment_id)
+                .execute
+            )
     except Exception as exc:
         raise SignedDownloadError(f"Gmail attachment fetch failed: {exc}") from exc
+    finally:
+        reset_current_tool_name(tool_token)
     return DownloadResult(
         filename=claims.get("fn") or "attachment",
         media_type=claims.get("mt") or "application/octet-stream",
@@ -504,13 +514,19 @@ async def _fetch_gmail_message(
     message_id, body_format = claims.get("mid"), claims.get("fmt")
     if not message_id or body_format not in ("raw", "html", "text"):
         raise SignedDownloadError("Gmail message token missing mid/fmt")
-    gmail = build("gmail", "v1", credentials=credentials)
+    gmail = build_google_service(
+        "gmail", "v1", credentials, principal_email=claims.get("sub")
+    )
+    tool_token = set_current_tool_name(SIGNED_DOWNLOAD_TOOL_NAME)
     try:
-        content, mime_type, extension, _notes = await _render_message_export(
-            gmail, message_id, body_format, include_links=bool(claims.get("lnk"))
-        )
+        with recycling(gmail):
+            content, mime_type, extension, _notes = await _render_message_export(
+                gmail, message_id, body_format, include_links=bool(claims.get("lnk"))
+            )
     except Exception as exc:
         raise SignedDownloadError(f"Gmail message export failed: {exc}") from exc
+    finally:
+        reset_current_tool_name(tool_token)
     return DownloadResult(
         filename=claims.get("fn") or f"message{extension}",
         media_type=mime_type,
