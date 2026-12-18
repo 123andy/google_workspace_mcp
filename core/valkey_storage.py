@@ -9,7 +9,7 @@ import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, TypeVar
 
-from glide import Logger as GlideLogger, LogLevel
+from glide import Logger as GlideLogger, LogLevel, Script
 from glide.glide_client import GlideClient
 from glide_shared.config import (
     AdvancedGlideClientConfiguration,
@@ -39,6 +39,12 @@ DEFAULT_REMOTE_REQUEST_TIMEOUT_MS = 5000
 DEFAULT_REMOTE_CONNECTION_TIMEOUT_MS = 10000
 
 _RECOVERABLE_ERRORS = (ClosingError, GlideConnectionError)
+
+_INCREMENT_WITH_EXPIRY = Script(
+    "local total = redis.call('INCRBY', KEYS[1], ARGV[1]) "
+    "redis.call('EXPIRE', KEYS[1], ARGV[2]) "
+    "return total"
+)
 
 
 def _env_str(env: Mapping[str, str], name: str) -> str:
@@ -273,13 +279,24 @@ class ResilientValkeyStore(ValkeyStore):
     async def increment_with_expiry(
         self, key: str, amount: int, ttl_seconds: int
     ) -> int:
-        """``INCRBY`` ``key`` and (re)set its expiry; return the new value."""
+        """``INCRBY`` ``key`` and set its expiry in one atomic script; return the total.
+
+        Not retried after a dropped connection: the script may already have run,
+        and a retry would count the units twice. The connection is replaced so
+        the next call works, and this one raises.
+        """
         await self.setup()
-
-        async def operation() -> int:
+        client = self._connected_client
+        if client is None:
+            await self._reconnect(failed_client=None, reason=None)
             client = self._connected_client
-            total = await client.incrby(key, int(amount))
-            await client.expire(key, int(ttl_seconds))
-            return int(total)
-
-        return await self._with_reconnect(operation)
+        try:
+            total = await client.invoke_script(
+                _INCREMENT_WITH_EXPIRY,
+                keys=[key],
+                args=[str(int(amount)), str(int(ttl_seconds))],
+            )
+        except _RECOVERABLE_ERRORS as exc:
+            await self._reconnect(failed_client=client, reason=exc)
+            raise
+        return int(total)
