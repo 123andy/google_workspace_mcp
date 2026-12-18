@@ -445,6 +445,26 @@ def is_per_minute_rate_limit_error(error: Any) -> bool:
     )
 
 
+CONCURRENCY_LIMIT_MESSAGE = "too many concurrent requests for user"
+
+
+def is_concurrency_limit_error(error: Any) -> bool:
+    """True for a 403/429 refused for Gmail's per-user concurrency limit.
+
+    Google gives these the same ``rateLimitExceeded`` reason as the per-minute
+    unit limit, so only the message tells them apart ("Too many concurrent
+    requests for user" against "Quota exceeded for quota metric ... per
+    minute per user"). One request on its own, moments later, usually succeeds.
+    """
+    status = getattr(getattr(error, "resp", None), "status", None)
+    if str(status) not in ("403", "429"):
+        return False
+    content = getattr(error, "content", None)
+    if isinstance(content, (bytes, bytearray)):
+        content = content.decode("utf-8", errors="replace")
+    return isinstance(content, str) and CONCURRENCY_LIMIT_MESSAGE in content.lower()
+
+
 def is_exhausted_quota_error(error: Any) -> bool:
     """True for an HttpError from a daily or storage quota: no retry can succeed."""
     status = getattr(getattr(error, "resp", None), "status", None)
@@ -458,6 +478,10 @@ PER_MINUTE_LIMIT_HINT = (
     "reset it. LLM: Wait a full 60 seconds before retrying, then use fewer results "
     "per search and avoid parallel Gmail calls."
 )
+CONCURRENCY_LIMIT_HINT = (
+    "Gmail refused this because too many requests for this user ran at once. "
+    "LLM: Retry after a few seconds, without running Gmail calls in parallel."
+)
 EXHAUSTED_QUOTA_HINT = (
     "This is a daily or storage quota, so retrying soon will not help. "
     "LLM: Tell the user; do not retry."
@@ -466,6 +490,8 @@ EXHAUSTED_QUOTA_HINT = (
 
 def quota_error_hint(error: Any) -> Optional[str]:
     """What an agent should do about a rate-limit or quota error; None for others."""
+    if is_concurrency_limit_error(error):
+        return CONCURRENCY_LIMIT_HINT
     if is_per_minute_rate_limit_error(error):
         return PER_MINUTE_LIMIT_HINT
     if is_exhausted_quota_error(error):

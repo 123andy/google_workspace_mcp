@@ -46,7 +46,10 @@ from core.file_limits import (
     get_max_file_bytes,
 )
 from core.gmail_quota import (
+    CONCURRENCY_LIMIT_HINT,
     EXHAUSTED_QUOTA_HINT,
+    PER_MINUTE_LIMIT_HINT,
+    is_concurrency_limit_error,
     is_exhausted_quota_error,
     is_per_minute_rate_limit_error,
     quota_error_hint,
@@ -78,9 +81,11 @@ logger = logging.getLogger(__name__)
 # trip Gmail's per-user concurrency limit ("Too many concurrent requests").
 GMAIL_SEARCH_HEADER_BATCH_SIZE = 10
 GMAIL_REQUEST_DELAY = 0.1
-# Batch parts that fail with a retryable error are re-fetched one by one, once
-# each: that re-fetch is the only retry batch traffic gets, so the inner fetch
-# must not run its own backoff ladder on top.
+# Batch parts that fail with a transient error (a 5xx, or Gmail's per-user
+# concurrency limit) are re-fetched one by one, once each: that re-fetch is the
+# only retry batch traffic gets, so the inner fetch must not run its own backoff
+# ladder on top. Parts refused for the per-minute unit limit or an exhausted
+# quota are not re-fetched (see _retryable_result_ids).
 BATCH_PART_REFETCH_RETRIES = 0
 
 
@@ -91,11 +96,15 @@ def sequential_fallback_ids(
 ) -> List[str]:
     """IDs to fetch one by one after a whole batch call failed.
 
-    None when the batch was refused for a rate limit or an exhausted quota:
-    an immediate request per item would hit the same limit, and each failed
-    request still costs units. Those items get the batch error as their result
-    instead, which tells the caller whether to wait a minute or stop.
+    None when the batch was refused for the per-minute unit limit or an
+    exhausted quota: an immediate request per item would hit the same limit,
+    and each failed request still costs units. Those items get the batch error
+    as their result instead, which tells the caller whether to wait or stop. A
+    refusal for the per-user concurrency limit still falls back: one request
+    at a time is what that limit allows.
     """
+    if is_concurrency_limit_error(batch_error):
+        return list(item_ids)
     if is_per_minute_rate_limit_error(batch_error) or is_exhausted_quota_error(
         batch_error
     ):
@@ -108,14 +117,14 @@ def sequential_fallback_ids(
 def quota_failure_note(errors: Iterable[Any]) -> Optional[str]:
     """One note for items that failed on a Gmail rate limit or quota, or None.
 
-    A daily or storage quota outranks a per-minute limit: waiting will not help.
+    The most severe hint wins: a daily or storage quota (waiting will not help),
+    then the per-minute unit limit, then the concurrency limit.
     """
     hints = {quota_error_hint(error) for error in errors}
-    hints.discard(None)
-    if not hints:
-        return None
-    hint = EXHAUSTED_QUOTA_HINT if EXHAUSTED_QUOTA_HINT in hints else hints.pop()
-    return f"Some items failed because of a Gmail rate limit or quota. {hint}"
+    for hint in (EXHAUSTED_QUOTA_HINT, PER_MINUTE_LIMIT_HINT, CONCURRENCY_LIMIT_HINT):
+        if hint in hints:
+            return f"Some items failed because of a Gmail rate limit or quota. {hint}"
+    return None
 
 
 RAW_BODY_TRUNCATE_LIMIT = 20000
@@ -722,14 +731,20 @@ def _retryable_result_ids(
 
     The batch API reports per-sub-request errors inside an otherwise successful
     response, so these are invisible to any client-side retry and have to be
-    re-fetched individually. Parts refused for a per-minute rate limit are left
-    out: Google's per-user window is a rolling 60 seconds, so a re-fetch moments
+    re-fetched individually. Parts refused for the per-minute unit limit are
+    left out: it behaves like a rolling 60-second window, so a re-fetch moments
     later is refused too and still spends units. They keep the part's error.
+    Parts refused for the per-user concurrency limit are re-fetched: one request
+    on its own usually gets through.
     """
     refetch = []
     for item_id in item_ids:
         error = results.get(item_id, {}).get("error")
-        if _is_retryable_error(error) and not is_per_minute_rate_limit_error(error):
+        if not _is_retryable_error(error):
+            continue
+        if is_concurrency_limit_error(error) or not is_per_minute_rate_limit_error(
+            error
+        ):
             refetch.append(item_id)
     return refetch
 
