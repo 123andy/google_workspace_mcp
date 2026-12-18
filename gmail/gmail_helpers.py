@@ -33,7 +33,17 @@ from html import unescape as html_unescape
 from html.parser import HTMLParser
 from threading import Lock
 from time import monotonic
-from typing import Any, Callable, Dict, Iterable, List, Literal, Mapping, Optional
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Literal,
+    Mapping,
+    Optional,
+)
 from urllib.parse import quote
 
 import httplib2
@@ -49,8 +59,8 @@ from core.gmail_quota import (
     CONCURRENCY_LIMIT_HINT,
     EXHAUSTED_QUOTA_HINT,
     PER_MINUTE_LIMIT_HINT,
+    blocks_further_requests,
     is_concurrency_limit_error,
-    is_exhausted_quota_error,
     is_per_minute_rate_limit_error,
     quota_error_hint,
 )
@@ -87,6 +97,7 @@ GMAIL_REQUEST_DELAY = 0.1
 # ladder on top. Parts refused for the per-minute unit limit or an exhausted
 # quota are not re-fetched (see _retryable_result_ids).
 BATCH_PART_REFETCH_RETRIES = 0
+DEFAULT_FETCH_RETRIES = 3
 
 
 def sequential_fallback_ids(
@@ -103,15 +114,45 @@ def sequential_fallback_ids(
     refusal for the per-user concurrency limit still falls back: one request
     at a time is what that limit allows.
     """
-    if is_concurrency_limit_error(batch_error):
-        return list(item_ids)
-    if is_per_minute_rate_limit_error(batch_error) or is_exhausted_quota_error(
-        batch_error
-    ):
+    if blocks_further_requests(batch_error):
         for item_id in item_ids:
             results[item_id] = {"data": None, "error": batch_error}
         return []
     return list(item_ids)
+
+
+def sequential_fallback_retries(batch_error: BaseException) -> int:
+    """Retries per item when a whole batch call failed and items go one by one.
+
+    After a concurrency refusal each item gets one attempt: the requests are
+    already one at a time, and a backoff ladder per item would multiply the
+    units spent if the user is also near the per-minute limit.
+    """
+    if is_concurrency_limit_error(batch_error):
+        return BATCH_PART_REFETCH_RETRIES
+    return DEFAULT_FETCH_RETRIES
+
+
+async def fetch_one_by_one(
+    item_ids: List[str],
+    results: Dict[str, Dict[str, Any]],
+    fetch: Callable[[str], Awaitable[tuple[str, Optional[dict], Optional[Exception]]]],
+    delay: float,
+) -> None:
+    """Run the sequential fallback, stopping at the first limit that blocks the rest.
+
+    Once one item is refused for the per-minute unit limit or an exhausted
+    quota, every later request would be refused too and still cost units, so
+    the remaining items get that error without being requested.
+    """
+    for index, item_id in enumerate(item_ids):
+        result_id, data, error = await fetch(item_id)
+        results[result_id] = {"data": data, "error": error}
+        if error is not None and blocks_further_requests(error):
+            for skipped_id in item_ids[index + 1 :]:
+                results[skipped_id] = {"data": None, "error": error}
+            return
+        await asyncio.sleep(delay)
 
 
 def quota_failure_note(errors: Iterable[Any]) -> Optional[str]:
@@ -740,11 +781,7 @@ def _retryable_result_ids(
     refetch = []
     for item_id in item_ids:
         error = results.get(item_id, {}).get("error")
-        if not _is_retryable_error(error):
-            continue
-        if is_concurrency_limit_error(error) or not is_per_minute_rate_limit_error(
-            error
-        ):
+        if _is_retryable_error(error) and not blocks_further_requests(error):
             refetch.append(item_id)
     return refetch
 
