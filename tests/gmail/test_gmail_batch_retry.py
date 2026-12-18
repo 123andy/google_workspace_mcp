@@ -291,7 +291,7 @@ async def test_message_batch_failure_does_not_restart_exhausted_retries(monkeypa
         def execute():
             nonlocal attempts
             attempts += 1
-            raise HttpError(_FakeResp(429), b"{}")
+            raise HttpError(_FakeResp(503), b"{}")
 
         request.execute.side_effect = execute
         return request
@@ -327,7 +327,7 @@ async def test_thread_batch_failure_does_not_restart_exhausted_retries(monkeypat
         def execute():
             nonlocal attempts
             attempts += 1
-            raise HttpError(_FakeResp(429), b"{}")
+            raise HttpError(_FakeResp(503), b"{}")
 
         request.execute.side_effect = execute
         return request

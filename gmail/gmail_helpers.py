@@ -143,7 +143,8 @@ async def fetch_one_by_one(
 
     Once one item is refused for the per-minute unit limit or an exhausted
     quota, every later request would be refused too and still cost units, so
-    the remaining items get that error without being requested.
+    the remaining items get that error without being requested. ``fetch``
+    should pass ``stop_on_blocking_limit=True`` so that item is not retried.
     """
     for index, item_id in enumerate(item_ids):
         result_id, data, error = await fetch(item_id)
@@ -644,12 +645,15 @@ async def _fetch_with_retry(
     item_label: str,
     log_prefix: str,
     max_retries: int = 3,
+    stop_on_blocking_limit: bool = False,
 ) -> tuple[str, Optional[dict], Optional[Exception]]:
     """Execute a Gmail read request, retrying transient failures.
 
     `build_request` is re-invoked per attempt so each retry gets a fresh
     request object. Backs off exponentially (1s, 2s, 4s) on retryable errors;
-    anything else is returned to the caller immediately. Returns
+    anything else is returned to the caller immediately. With
+    `stop_on_blocking_limit`, a per-minute or exhausted-quota refusal is
+    returned at once too (5xx, SSL and concurrency errors still retry). Returns
     `(item_id, response, error)` with exactly one of response/error set.
     """
     last_error: Optional[Exception] = None
@@ -660,6 +664,8 @@ async def _fetch_with_retry(
         except Exception as error:
             last_error = error
             if not _is_retryable_error(error) or attempt == max_retries:
+                break
+            if stop_on_blocking_limit and blocks_further_requests(error):
                 break
             delay = 2**attempt
             logger.warning(
