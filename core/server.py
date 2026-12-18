@@ -17,6 +17,7 @@ install_startup_warning_filters()
 from auth.auth_info_middleware import AuthInfoMiddleware
 from core.camel_case_middleware import CamelCaseArgumentsMiddleware
 from core.gmail_quota import start_gmail_quota_meter, stop_gmail_quota_meter
+from gmail.gmail_limits import validate_gmail_limits
 from core.portable_schema_middleware import PortableSchemaMiddleware
 from core.toolset_header_middleware import ToolsetHeaderMiddleware
 from auth.google_auth import (
@@ -432,8 +433,9 @@ async def _google_api_executor(server: FastMCP):
 async def _gmail_quota_meter(server: FastMCP):
     """Attach the Gmail quota counter to this event loop (see core.gmail_quota).
 
-    Invalid quota settings fail startup here.
+    Invalid quota or Gmail limit settings fail startup here.
     """
+    validate_gmail_limits()
     await start_gmail_quota_meter()
     try:
         yield None

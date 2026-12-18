@@ -20,9 +20,9 @@ Search messages by query. Returns message IDs, thread IDs, and Gmail web links.
 |-----------|------|----------|---------|-------|
 | query | string | yes | | Gmail search query (see operators below) |
 | user_google_email | string | yes | | |
-| page_size | integer | no | 10 | Max results per page |
+| page_size | integer | no | 10 | Max results per page; the server caps it (default 25) and says so when it clamps |
 | page_token | any | no | | Pagination token |
-| include_headers | boolean | no | false | Also return Subject, From, Date and label IDs per result; costs one metadata read per result |
+| include_headers | boolean | no | false | Also return Subject, From, Date and label IDs per result; costs one metadata read per result. Headers for at most 25 results (server setting); the output lists the rest to fetch with get_gmail_messages_content_batch(format="metadata") |
 
 ### get_gmail_message_content
 Get full content of a single message (subject, sender, recipients, date, Message-ID, body).
@@ -50,7 +50,7 @@ expected_sha256 detects a changed representation. Raw and rendered messages are 
 64 MiB, or WORKSPACE_MCP_MAX_FILE_BYTES when smaller.
 
 ### get_gmail_messages_content_batch
-Get content of multiple messages in one request. Auto-batches in chunks of 25.
+Get content of multiple messages in one request. At most 25 IDs per call (server setting); extra IDs are not fetched, and the output lists them to request in another call.
 
 | Parameter | Type | Required | Default | Notes |
 |-----------|------|----------|---------|-------|
@@ -72,7 +72,7 @@ Get all messages in a conversation thread.
 | include_links | boolean | no | false | Append a LINKS section listing the http(s) URLs from the HTML body that the text output omits; only applies to body_format="text" |
 
 ### get_gmail_threads_content_batch
-Get content of multiple threads in one request. Auto-batches in chunks of 25.
+Get content of multiple threads in one request. At most 10 IDs per call (server setting); extra IDs are not fetched, and the output lists them to request in another call.
 
 | Parameter | Type | Required | Default | Notes |
 |-----------|------|----------|---------|-------|
@@ -213,7 +213,7 @@ Add or remove labels on multiple messages, or on every message of whole threads,
 | thread_ids | array of strings | one of | | Thread IDs; changes every message in each thread |
 | add_label_ids | array of strings | no | | Label IDs to add |
 | remove_label_ids | array of strings | no | | Label IDs to remove |
-| verify | boolean | no | true | Read messages back and report which ids actually changed (Gmail silently ignores unknown ids). Set false for very large sweeps. Not needed for thread_ids |
+| verify | boolean | no | server setting (true unless the operator turned it off) | Read messages back and report which ids actually changed (Gmail silently ignores unknown ids). Pass true to confirm, false for very large sweeps. Not needed for thread_ids |
 
 **Common label operations:**
 - Archive: remove `"INBOX"`
@@ -267,7 +267,7 @@ Create, delete, update, or apply a filter. Update recreates the filter (Gmail ha
 - Unpaginated search results are incomplete -- always check for and follow `next_page_token` when you need full coverage.
 
 ### Batch Operations
-- `get_gmail_messages_content_batch` and `get_gmail_threads_content_batch` fetch in chunks of 25 to avoid SSL exhaustion.
+- `get_gmail_messages_content_batch` takes at most 25 IDs per call and `get_gmail_threads_content_batch` at most 10 (server settings); pass more and the output lists the IDs left to request. Every Gmail read spends the user's per-minute quota, so prefer `format="metadata"` and small batches when bodies are not needed.
 - `batch_modify_gmail_message_labels` sends `message_ids` in one Gmail call, which accepts up to 1000 ids; split larger sets across calls.
 
 ### Label IDs
