@@ -98,6 +98,9 @@ GMAIL_REQUEST_DELAY = 0.1
 # quota are not re-fetched (see _retryable_result_ids).
 BATCH_PART_REFETCH_RETRIES = 0
 DEFAULT_FETCH_RETRIES = 3
+# Each item in a one-by-one fallback after a concurrency refusal gets a single
+# attempt (see sequential_fallback_retries).
+CONCURRENCY_FALLBACK_RETRIES = 0
 
 
 def sequential_fallback_ids(
@@ -129,7 +132,7 @@ def sequential_fallback_retries(batch_error: BaseException) -> int:
     units spent if the user is also near the per-minute limit.
     """
     if is_concurrency_limit_error(batch_error):
-        return BATCH_PART_REFETCH_RETRIES
+        return CONCURRENCY_FALLBACK_RETRIES
     return DEFAULT_FETCH_RETRIES
 
 
