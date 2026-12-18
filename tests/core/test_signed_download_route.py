@@ -92,7 +92,7 @@ async def test_tool_mints_url_and_route_streams_it(monkeypatch, tmp_path):
             patch(
                 "auth.oauth21_session_store.get_oauth21_session_store", lambda: store
             ),
-            patch.object(sd, "build", lambda *a, **k: service),
+            patch.object(sd, "build_google_service", lambda *a, **k: service),
         ):
             async with Client(server) as client:
                 result = await client.call_tool(
@@ -189,8 +189,9 @@ async def test_legacy_mode_credentials_only_in_the_credential_store_round_trip(
     auth = AsyncMock(return_value=(service, "user@example.com"))
     used = {}
 
-    def build(*args, **kwargs):
-        used["token"] = kwargs["credentials"].token
+    def build_google_service(name, version, credentials, *, principal_email):
+        used["token"] = credentials.token
+        used["principal"] = principal_email
         return service
 
     try:
@@ -200,7 +201,7 @@ async def test_legacy_mode_credentials_only_in_the_credential_store_round_trip(
                 "auth.oauth21_session_store.get_oauth21_session_store",
                 lambda: empty_session_store,
             ),
-            patch.object(sd, "build", build),
+            patch.object(sd, "build_google_service", build_google_service),
         ):
             async with Client(server) as client:
                 result = await client.call_tool(
@@ -228,6 +229,7 @@ async def test_legacy_mode_credentials_only_in_the_credential_store_round_trip(
             assert ok.status_code == 200
             assert ok.content == PAYLOAD
             assert used["token"] == "ya29.from-store"
+            assert used["principal"] == "user@example.com"
             assert ok.headers["x-content-type-options"] == "nosniff"
             assert ok.headers["cache-control"] == "no-store"
             store.store_credential.assert_not_called()
@@ -321,7 +323,7 @@ async def test_content_disposition_carries_the_resolved_name(
             patch(
                 "auth.oauth21_session_store.get_oauth21_session_store", lambda: store
             ),
-            patch.object(sd, "build", lambda *a, **k: service),
+            patch.object(sd, "build_google_service", lambda *a, **k: service),
         ):
             async with Client(server) as client:
                 result = await client.call_tool(

@@ -30,23 +30,18 @@ def test_build_authorized_http_uses_configured_timeout(monkeypatch, raw, expecte
     mock_credentials = MagicMock()
     mock_http = MagicMock()
     mock_http.redirect_codes = {300, 301, 302, 303, 307, 308}
-    mock_authorized = MagicMock()
 
-    with (
-        patch(
-            "auth.google_auth.httplib2.Http", return_value=mock_http
-        ) as mock_http_cls,
-        patch(
-            "auth.google_auth.google_auth_httplib2.AuthorizedHttp",
-            return_value=mock_authorized,
-        ) as mock_auth_http_cls,
-    ):
-        result = _build_authorized_http(mock_credentials)
+    with patch(
+        "auth.google_auth.httplib2.Http", return_value=mock_http
+    ) as mock_http_cls:
+        result = _build_authorized_http(mock_credentials, "user@example.com")
 
     mock_http_cls.assert_called_once_with(timeout=expected)
-    mock_auth_http_cls.assert_called_once_with(mock_credentials, http=mock_http)
     assert mock_http.redirect_codes == {300, 301, 302, 303, 307}
-    assert result is mock_authorized
+    assert isinstance(result, google_auth.MeteredAuthorizedHttp)
+    assert result.credentials is mock_credentials
+    assert result.http is mock_http
+    assert result.principal_email == "user@example.com"
 
 
 def test_google_api_timeout_follows_env(monkeypatch):
@@ -62,7 +57,9 @@ def test_google_api_timeout_rejects_invalid_values(monkeypatch, raw):
 
 
 def test_recycled_connection_is_reused():
-    service = build_google_service("gmail", "v1", AnonymousCredentials())
+    service = build_google_service(
+        "gmail", "v1", AnonymousCredentials(), principal_email="user@example.com"
+    )
     pooled_http = service._http.http
 
     with recycling(service):
@@ -131,7 +128,8 @@ async def test_get_authenticated_google_service_builds_service_with_authorized_h
         "auth.google_auth.get_credentials", lambda **kwargs: credentials
     )
     monkeypatch.setattr(
-        "auth.google_auth._build_authorized_http", lambda creds: authorized_http
+        "auth.google_auth._build_authorized_http",
+        lambda creds, principal_email=None: authorized_http,
     )
     build = MagicMock(return_value=service)
     monkeypatch.setattr("auth.google_auth.build", build)

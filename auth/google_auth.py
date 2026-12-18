@@ -1,6 +1,7 @@
 # auth/google_auth.py
 
 import asyncio
+import functools
 import hashlib
 import jwt
 import logging
@@ -37,6 +38,7 @@ from core.config import (
     get_oauth_redirect_uri,
 )
 from core.context import get_fastmcp_session_id
+from core.gmail_quota import is_gmail_uri, meter_gmail_request
 
 # Try to import FastMCP dependencies (may not be available in all environments)
 try:
@@ -147,18 +149,83 @@ def _acquire_http() -> httplib2.Http:
     return http
 
 
+class MeteredAuthorizedHttp(google_auth_httplib2.AuthorizedHttp):
+    """AuthorizedHttp that meters Gmail quota units for the user it acts for.
+
+    A subclass, not a wrapper: ``recycling`` pools ``.http`` and callers read
+    ``.credentials``. Only the first attempt is metered; the retry after a
+    credential refresh re-enters ``request`` and passes straight through, so
+    one logical request logs one line with its final status.
+    """
+
+    def __init__(
+        self,
+        credentials: google.auth.credentials.Credentials,
+        http: httplib2.Http,
+        *,
+        principal_email: Optional[str],
+    ) -> None:
+        super().__init__(credentials, http=http)
+        self.principal_email = principal_email
+
+    def request(
+        self,
+        uri: str,
+        method: str = "GET",
+        body: Any = None,
+        headers: Optional[Dict[str, str]] = None,
+        redirections: int = httplib2.DEFAULT_MAX_REDIRECTS,
+        connection_type: Any = None,
+        **kwargs: Any,
+    ) -> Tuple[Any, Any]:
+        send = functools.partial(
+            super().request,
+            uri,
+            method,
+            body=body,
+            headers=headers,
+            redirections=redirections,
+            connection_type=connection_type,
+            **kwargs,
+        )
+        if kwargs.get("_credential_refresh_attempt", 0) or not is_gmail_uri(uri):
+            return send()
+        return meter_gmail_request(
+            send,
+            user=self.principal_email,
+            http_method=method,
+            uri=uri,
+            body=body,
+        )
+
+
 def _build_authorized_http(
     credentials: google.auth.credentials.Credentials,
-) -> google_auth_httplib2.AuthorizedHttp:
+    principal_email: Optional[str] = None,
+) -> MeteredAuthorizedHttp:
     """Return credentialed HTTP over a pooled, timeout-bounded connection."""
-    return google_auth_httplib2.AuthorizedHttp(credentials, http=_acquire_http())
+    return MeteredAuthorizedHttp(
+        credentials, _acquire_http(), principal_email=principal_email
+    )
 
 
 def build_google_service(
-    service_name: str, version: str, credentials: google.auth.credentials.Credentials
+    service_name: str,
+    version: str,
+    credentials: google.auth.credentials.Credentials,
+    *,
+    principal_email: Optional[str],
 ) -> Resource:
-    """Build a discovery client on a pooled, timeout-bounded connection."""
-    return build(service_name, version, http=_build_authorized_http(credentials))
+    """Build a discovery client on a pooled, timeout-bounded connection.
+
+    ``principal_email`` is the user the requests act for; Gmail quota is
+    metered against it.
+    """
+    return build(
+        service_name,
+        version,
+        http=_build_authorized_http(credentials, principal_email),
+    )
 
 
 @contextmanager
@@ -1567,7 +1634,6 @@ async def get_authenticated_google_service(
         raise GoogleAuthenticationError(auth_response)
 
     try:
-        service = build_google_service(service_name, version, credentials)
         log_user_email = user_google_email
 
         # Try to get email from credentials if needed for validation
@@ -1583,6 +1649,10 @@ async def get_authenticated_google_service(
                     logger.info(f"[{tool_name}] Token email: {token_email}")
             except Exception as e:
                 logger.debug(f"[{tool_name}] Could not decode id_token: {e}")
+
+        service = build_google_service(
+            service_name, version, credentials, principal_email=log_user_email
+        )
 
         logger.info(
             f"[{tool_name}] Successfully authenticated {service_name} service for user: {log_user_email}"
