@@ -27,6 +27,7 @@ do not matter. Expired lease rows are swept like any other.
 import asyncio
 import json
 import logging
+import re
 import time
 from typing import Any, Mapping, Optional, SupportsFloat
 
@@ -37,6 +38,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_POOL_MIN_SIZE = 1
 DEFAULT_POOL_MAX_SIZE = 5
+# Per-minute counter rows older than this are swept; only the current minute is read.
+MINUTE_COUNTER_RETENTION_SECONDS = 3600
+_IDENTIFIER_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 
 
 class SweepingPostgreSQLStore(PostgreSQLStore):
@@ -67,6 +71,8 @@ class SweepingPostgreSQLStore(PostgreSQLStore):
         # boot sweeps immediately, clearing anything that expired while down.
         self._last_sweep_monotonic: Optional[float] = None
         self._sweep_task: Optional[asyncio.Task] = None
+        self._counter_sweeps: dict[str, float] = {}
+        self._counter_sweep_tasks: set[asyncio.Task] = set()
 
     async def _create_pool(self) -> asyncpg.Pool:
         if self._url:
@@ -189,3 +195,61 @@ class SweepingPostgreSQLStore(PostgreSQLStore):
             owner,
         )
         return result.split()[-1] != "0"
+
+    # --- Per-minute counters --------------------------------------------------------
+
+    async def ensure_minute_counter_table(self, table: str) -> None:
+        """Create ``table`` for ``add_minute_units`` if it does not exist."""
+        _validate_identifier(table)
+        await self.setup()
+        await self._initialized_pool.execute(
+            f"CREATE TABLE IF NOT EXISTS {table} ("  # noqa: S608 - identifier validated
+            "subject TEXT NOT NULL, minute TIMESTAMPTZ NOT NULL, "
+            "units BIGINT NOT NULL, PRIMARY KEY (subject, minute))"
+        )
+
+    async def add_minute_units(self, table: str, subject: str, units: int) -> int:
+        """Add ``units`` to ``subject``'s count for the current minute; return the total.
+
+        One atomic statement, so concurrent callers on every replica see distinct
+        running totals. The minute is the database's ``now()``, not the pod clock.
+        """
+        _validate_identifier(table)
+        await self.setup()
+        total = await self._initialized_pool.fetchval(
+            f"INSERT INTO {table} AS t (subject, minute, units) "  # noqa: S608 - identifier validated
+            "VALUES ($1, date_trunc('minute', now()), $2) "
+            "ON CONFLICT (subject, minute) DO UPDATE SET units = t.units + EXCLUDED.units "
+            "RETURNING units",
+            subject,
+            int(units),
+        )
+        self._maybe_sweep_counter(table)
+        return int(total)
+
+    def _maybe_sweep_counter(self, table: str) -> None:
+        if self._sweep_interval_seconds <= 0:
+            return
+        now = time.monotonic()
+        last = self._counter_sweeps.get(table)
+        if last is not None and now - last < self._sweep_interval_seconds:
+            return
+        self._counter_sweeps[table] = now
+        task = asyncio.create_task(self._sweep_counter(table))
+        self._counter_sweep_tasks.add(task)
+        task.add_done_callback(self._counter_sweep_tasks.discard)
+
+    async def _sweep_counter(self, table: str) -> None:
+        try:
+            await self._initialized_pool.execute(
+                f"DELETE FROM {table} "  # noqa: S608 - identifier validated
+                "WHERE minute < now() - make_interval(secs => $1)",
+                float(MINUTE_COUNTER_RETENTION_SECONDS),
+            )
+        except Exception as exc:
+            logger.warning("Counter sweep on %s failed: %s", table, exc)
+
+
+def _validate_identifier(name: str) -> None:
+    if not _IDENTIFIER_RE.match(name):
+        raise ValueError(f"Invalid SQL identifier: {name!r}")

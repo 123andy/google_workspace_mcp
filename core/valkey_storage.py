@@ -269,3 +269,17 @@ class ResilientValkeyStore(ValkeyStore):
                 super()._delete_managed_entries, keys=keys, collection=collection
             )
         )
+
+    async def increment_with_expiry(
+        self, key: str, amount: int, ttl_seconds: int
+    ) -> int:
+        """``INCRBY`` ``key`` and (re)set its expiry; return the new value."""
+        await self.setup()
+
+        async def operation() -> int:
+            client = self._connected_client
+            total = await client.incrby(key, int(amount))
+            await client.expire(key, int(ttl_seconds))
+            return int(total)
+
+        return await self._with_reconnect(operation)
