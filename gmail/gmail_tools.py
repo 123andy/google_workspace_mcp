@@ -67,6 +67,17 @@ from auth.scopes import (
     GMAIL_LABELS_SCOPE,
     has_required_scopes,
 )
+from gmail.gmail_limits import (
+    clamp_ids,
+    get_gmail_messages_batch_max_ids,
+    get_gmail_search_max_headers,
+    get_gmail_search_max_page_size,
+    get_gmail_threads_batch_max_ids,
+    get_gmail_verify_label_changes_default,
+    ids_over_cap_note,
+    search_headers_note,
+    search_page_size_note,
+)
 from gmail.gmail_helpers import (
     BATCH_PART_REFETCH_RETRIES,
     DRAFT_LIST_DEFAULT_PAGE_SIZE,
@@ -2044,7 +2055,9 @@ def _format_gmail_results_plain(
 
         if headers_by_id is not None:
             headers = headers_by_id.get(message_id)
-            if headers is None:
+            if message_id not in headers_by_id:
+                lines.append("     Headers: not fetched (over the header limit)")
+            elif headers is None:
                 lines.append("     Headers: unavailable (metadata fetch failed)")
             else:
                 lines.extend(
@@ -2114,11 +2127,14 @@ async def search_gmail_messages(
             Results include drafts unless the query excludes them (e.g. in:sent or -in:drafts).
         user_google_email (str): The user's Google email address. Required.
         page_size (int): The maximum number of messages to return. Defaults to 10.
+            The server caps it (25 unless configured otherwise); a larger value
+            returns at most the cap and says so.
         page_token (Optional[str]): Token for retrieving the next page of results. Use the next_page_token from a previous response.
         include_headers (bool): If True, also fetch each message's metadata and include
             Subject, From, Date and label IDs (e.g. DRAFT, SENT) per result. Costs one
-            metadata get per result, grouped into HTTP batches of up to 10, plus retries
-            for transient failures.
+            metadata get per result, grouped into HTTP batches of up to 10, plus a
+            retry for transient failures. Headers are fetched for at most 25 results
+            (server setting); the output lists any others to fetch separately.
             Defaults to False (output unchanged from prior versions).
 
     Returns:
@@ -2130,6 +2146,12 @@ async def search_gmail_messages(
         f"[search_gmail_messages] Email: '{user_google_email}', query_len={len(query)}, Page size: {page_size}"
     )
     logger.debug(f"[search_gmail_messages] Query: '{query}'")
+
+    notes: List[str] = []
+    requested_page_size = page_size
+    page_size_cap = get_gmail_search_max_page_size()
+    if page_size_cap is not None and page_size > page_size_cap:
+        page_size = page_size_cap
 
     # Build the API request parameters
     request_params = {"userId": "me", "q": query, "maxResults": page_size}
@@ -2163,6 +2185,8 @@ async def search_gmail_messages(
             for msg in messages
             if msg and isinstance(msg, dict) and msg.get("id")
         ]
+        header_cap = get_gmail_search_max_headers()
+        result_ids, skipped_ids = clamp_ids(result_ids, header_cap)
         try:
             headers_by_id = await _fetch_search_result_headers(service, result_ids)
         except Exception as exc:
@@ -2172,10 +2196,18 @@ async def search_gmail_messages(
                 exc,
             )
             headers_by_id = dict.fromkeys(result_ids)
+        if skipped_ids:
+            notes.append(search_headers_note(header_cap, skipped_ids))
+    if page_size != requested_page_size and messages:
+        notes.append(
+            search_page_size_note(requested_page_size, page_size, bool(next_page_token))
+        )
 
     formatted_output = _format_gmail_results_plain(
         messages, query, next_page_token, headers_by_id, user_google_email
     )
+    if notes:
+        formatted_output += "\n\n" + "\n".join(notes)
 
     logger.info(f"[search_gmail_messages] Found {len(messages)} messages")
     if next_page_token:
@@ -2467,10 +2499,11 @@ async def get_gmail_messages_content_batch(
 ) -> str:
     """
     Retrieves the content of multiple Gmail messages in a single batch request.
-    Supports up to 25 messages per batch to prevent SSL connection exhaustion.
+    Returns at most 25 messages per call (server setting); when more IDs are
+    passed, the output lists the rest to request in another call.
 
     Args:
-        message_ids (List[str]): List of Gmail message IDs to retrieve; fetched in batches of 25.
+        message_ids (List[str]): List of Gmail message IDs to retrieve (at most 25 per call).
         user_google_email (str): The user's Google email address. Required.
         format (Literal["full", "metadata"]): Message format. "full" includes body, "metadata" only headers.
         body_format (Literal["text", "html", "raw"]): Body output format (only applies when format='full').
@@ -2489,6 +2522,8 @@ async def get_gmail_messages_content_batch(
     if not message_ids:
         raise UserInputError("No message IDs provided")
     _validate_message_format_options(format, body_format)
+    id_cap = get_gmail_messages_batch_max_ids()
+    message_ids, remaining_ids = clamp_ids(message_ids, id_cap)
 
     output_messages = []
     message_format: Literal["metadata", "full"] = (
@@ -2647,6 +2682,14 @@ async def get_gmail_messages_content_batch(
     # Combine all messages with separators
     final_output = f"Retrieved {len(message_ids)} messages:\n\n"
     final_output += "\n---\n\n".join(output_messages)
+    if remaining_ids:
+        final_output += "\n\n" + ids_over_cap_note(
+            tool="get_gmail_messages_content_batch",
+            param="message_ids",
+            kind="message",
+            cap=id_cap,
+            remaining=remaining_ids,
+        )
 
     return final_output
 
@@ -4898,10 +4941,11 @@ async def get_gmail_threads_content_batch(
 ) -> str:
     """
     Retrieves the content of multiple Gmail threads in a single batch request.
-    Supports up to 25 threads per batch to prevent SSL connection exhaustion.
+    Returns at most 10 threads per call (server setting); when more IDs are
+    passed, the output lists the rest to request in another call.
 
     Args:
-        thread_ids (List[str]): A list of Gmail thread IDs to retrieve. The function will automatically batch requests in chunks of 25.
+        thread_ids (List[str]): A list of Gmail thread IDs to retrieve (at most 10 per call).
         user_google_email (str): The user's Google email address. Required.
         body_format (Literal["text", "html", "raw"]): Body output format.
             "text" (default) returns plaintext (HTML converted to text as fallback).
@@ -4918,6 +4962,8 @@ async def get_gmail_threads_content_batch(
 
     if not thread_ids:
         raise ValueError("No thread IDs provided")
+    id_cap = get_gmail_threads_batch_max_ids()
+    thread_ids, remaining_ids = clamp_ids(thread_ids, id_cap)
 
     output_threads = []
 
@@ -5024,7 +5070,16 @@ async def get_gmail_threads_content_batch(
 
     # Combine all threads with separators
     header = f"Retrieved {len(thread_ids)} threads:"
-    return header + "\n\n" + "\n---\n\n".join(output_threads)
+    output = header + "\n\n" + "\n---\n\n".join(output_threads)
+    if remaining_ids:
+        output += "\n\n" + ids_over_cap_note(
+            tool="get_gmail_threads_content_batch",
+            param="thread_ids",
+            kind="thread",
+            cap=id_cap,
+            remaining=remaining_ids,
+        )
+    return output
 
 
 @server.tool(
@@ -5684,7 +5739,7 @@ async def batch_modify_gmail_message_labels(
     message_ids: _OptionalLabelIdList = None,
     add_label_ids: _OptionalLabelIdList = None,
     remove_label_ids: _OptionalLabelIdList = None,
-    verify: bool = True,
+    verify: Optional[bool] = None,
     thread_ids: _OptionalLabelIdList = None,
 ) -> str:
     """
@@ -5711,9 +5766,11 @@ async def batch_modify_gmail_message_labels(
         message_ids (Optional[List[str]]): Message IDs to modify.
         add_label_ids (Optional[List[str]]): Label IDs to add.
         remove_label_ids (Optional[List[str]]): Label IDs to remove.
-        verify (bool): Read message_ids back and report per-id outcomes, at the
-            cost of one extra read per id (batched 25 at a time). Set False for
-            very large sweeps where an unverified result is acceptable. Has no
+        verify (Optional[bool]): Read message_ids back and report per-id
+            outcomes, at the cost of one extra read per id (batched 25 at a
+            time). Omit it to use the server's default (on unless the operator
+            turned it off); pass True to confirm the change, or False for very
+            large sweeps where an unverified result is acceptable. Has no
             effect on thread_ids, which always report per thread.
         thread_ids (Optional[List[str]]): Thread (conversation) IDs to modify.
 
@@ -5772,6 +5829,8 @@ async def batch_modify_gmail_message_labels(
 
     total = len(message_ids)
 
+    if verify is None:
+        verify = get_gmail_verify_label_changes_default()
     if not verify:
         return (
             f"Requested label changes for {total} message ID(s): {action_summary}\n"
