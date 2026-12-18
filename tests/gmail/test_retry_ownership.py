@@ -18,9 +18,12 @@ from googleapiclient.errors import HttpError
 import auth.google_auth as google_auth
 from auth.google_auth import build_google_service
 from core.gmail_quota import (
+    CONCURRENCY_LIMIT_HINT,
     PER_MINUTE_LIMIT_HINT,
+    is_concurrency_limit_error,
     is_exhausted_quota_error,
     is_per_minute_rate_limit_error,
+    quota_error_hint,
 )
 from core.utils import handle_http_errors
 from gmail.gmail_helpers import _is_retryable_error, send_message_once
@@ -147,14 +150,47 @@ def _parts(status: int, body: str, ok_body: str) -> list[tuple[str, int, str]]:
     return [(i, status, body) if i in FAILED else (i, 200, ok_body % i) for i in IDS]
 
 
+def _google_error(code: int, message: str) -> str:
+    """An error body shaped like Gmail's: message, reason and status."""
+    return json.dumps(
+        {
+            "error": {
+                "code": code,
+                "message": message,
+                "errors": [
+                    {
+                        "message": message,
+                        "domain": "global",
+                        "reason": "rateLimitExceeded",
+                    }
+                ],
+                "status": "RESOURCE_EXHAUSTED",
+            }
+        }
+    )
+
+
+PER_MINUTE_429 = _google_error(
+    429,
+    "Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per "
+    "minute per user' of service 'gmail.googleapis.com' for consumer "
+    "'project_number:1'.",
+)
+CONCURRENCY_429 = _google_error(429, "Too many concurrent requests for user.")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("site", list(SITES))
+@pytest.mark.parametrize(
+    "limited",
+    [PER_MINUTE_429, _error(429, "rateLimitExceeded")],
+    ids=["units-per-minute", "reason-only"],
+)
 async def test_rate_limited_batch_parts_are_not_refetched(
-    monkeypatch: pytest.MonkeyPatch, site: str
+    monkeypatch: pytest.MonkeyPatch, site: str, limited: str
 ) -> None:
-    """Google's window is a rolling 60 s: a re-fetch a second later is refused too."""
+    """The limit behaves like a rolling 60 s: a re-fetch a second later is refused too."""
     run, before, ok_body = SITES[site]
-    limited = _error(429, "rateLimitExceeded")
     service, fake_http = _gmail(
         monkeypatch, [*before, _batch_response(_parts(429, limited, ok_body))]
     )
@@ -194,6 +230,96 @@ async def test_5xx_batch_parts_are_refetched_once_each(
     assert len(fake_http.requests) - len(before) == 1 + len(FAILED)
     assert "HttpError" not in result
     assert PER_MINUTE_LIMIT_HINT not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("site", list(SITES))
+async def test_concurrency_refused_batch_parts_are_refetched_once_each(
+    monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    """One request on its own gets past the concurrency limit; no 60 s hint."""
+    run, before, ok_body = SITES[site]
+    service, fake_http = _gmail(
+        monkeypatch,
+        [
+            *before,
+            _batch_response(_parts(429, CONCURRENCY_429, ok_body)),
+            *[_json(200, ok_body % i) for i in FAILED],
+        ],
+    )
+
+    result = await run(service)
+
+    assert len(fake_http.requests) - len(before) == 1 + len(FAILED)
+    assert "HttpError" not in result
+    assert PER_MINUTE_LIMIT_HINT not in result
+    assert CONCURRENCY_LIMIT_HINT not in result
+
+
+@pytest.mark.asyncio
+async def test_concurrency_refetch_that_fails_again_gets_the_concurrency_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, fake_http = _gmail(
+        monkeypatch,
+        [
+            _batch_response(_parts(429, CONCURRENCY_429, _METADATA)),
+            *[_json(429, CONCURRENCY_429) for _ in FAILED],
+        ],
+    )
+
+    result = await _content(service)
+
+    assert len(fake_http.requests) == 1 + len(FAILED)
+    assert CONCURRENCY_LIMIT_HINT in result
+    assert PER_MINUTE_LIMIT_HINT not in result
+
+
+@pytest.mark.asyncio
+async def test_batch_refused_for_concurrency_falls_back_one_by_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, fake_http = _gmail(
+        monkeypatch,
+        [_json(429, CONCURRENCY_429), *[_json(200, _METADATA % i) for i in IDS]],
+    )
+
+    result = await _content(service)
+
+    assert len(fake_http.requests) == 1 + len(IDS)
+    assert "HttpError" not in result
+
+
+@pytest.mark.parametrize(
+    ("body", "concurrency", "hint"),
+    [
+        (CONCURRENCY_429, True, CONCURRENCY_LIMIT_HINT),
+        (PER_MINUTE_429, False, PER_MINUTE_LIMIT_HINT),
+        (_error(429, "rateLimitExceeded"), False, PER_MINUTE_LIMIT_HINT),
+    ],
+    ids=["concurrency", "units-per-minute", "reason-only"],
+)
+def test_concurrency_is_told_apart_by_message(
+    body: str, concurrency: bool, hint: str
+) -> None:
+    error = _raw_http_error(429, body)
+    assert is_concurrency_limit_error(error) is concurrency
+    assert is_per_minute_rate_limit_error(error) is True
+    assert quota_error_hint(error) == hint
+
+
+@pytest.mark.asyncio
+async def test_concurrency_message_does_not_say_wait_60_seconds() -> None:
+    @handle_http_errors("probe_tool")
+    async def probe() -> None:
+        raise _raw_http_error(429, CONCURRENCY_429)
+
+    with pytest.raises(ToolError) as excinfo:
+        await probe()
+
+    message = str(excinfo.value)
+    assert CONCURRENCY_LIMIT_HINT in message
+    assert "60 seconds" not in message
 
 
 @pytest.mark.asyncio
