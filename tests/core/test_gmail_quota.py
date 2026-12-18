@@ -364,3 +364,37 @@ async def test_counter_table_created_concurrently_by_another_replica(
 
     assert await store.add_minute_units("units", "a@example.com", 7) == 7
     assert (pool.creates, pool.inserts) == (1, 2)
+
+
+def test_meter_faults_log_a_traceback_at_debug(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    gq._meter_last_warning.clear()
+    with caplog.at_level(logging.DEBUG, logger="core.gmail_quota"):
+        for _ in range(2):
+            try:
+                raise RuntimeError("meter bug")
+            except RuntimeError as exc:
+                gq._warn_meter_fault("testing", exc)
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    debugs = [r for r in caplog.records if r.levelno == logging.DEBUG]
+    assert len(warnings) == 1  # once a minute
+    assert "meter bug" not in warnings[0].getMessage()  # type only
+    assert len(debugs) == 2 and all(r.exc_info for r in debugs)
+
+
+def test_counter_failures_log_a_traceback_at_debug(
+    loop_thread: "_LoopThread", caplog: pytest.LogCaptureFixture
+) -> None:
+    class Broken(_SharedBackend):
+        async def add(self, user: str, units: int) -> int:
+            raise ConnectionError("db down at 10.0.0.5")
+
+    counter = GmailUnitCounter(Broken(), loop_thread.loop)
+    with caplog.at_level(logging.DEBUG, logger="core.gmail_quota"):
+        assert counter.add("a@example.com", 5) is None
+
+    [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert "10.0.0.5" not in warning.getMessage()
+    assert any(r.levelno == logging.DEBUG and r.exc_info for r in caplog.records)

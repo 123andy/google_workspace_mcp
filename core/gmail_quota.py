@@ -596,6 +596,8 @@ class GmailUnitCounter:
                 f"{NOTICE_PREFIX} {backend} counter failed ({type(exc).__name__}); "
                 "request not counted",
             )
+            # Every time, with the traceback, for diagnosing a recurring failure.
+            logger.debug(f"{NOTICE_PREFIX} {backend} counter failure", exc_info=exc)
         return None
 
 
@@ -701,7 +703,11 @@ _meter_last_warning: dict[str, float] = {}
 
 
 def _warn_meter_fault(stage: str, exc: BaseException) -> None:
-    """Log a metering bug at most once a minute per stage; never raise."""
+    """Log a metering bug at most once a minute per stage; never raise.
+
+    The traceback goes to DEBUG every time, so a recurring bug can be traced.
+    """
+    logger.debug(f"{NOTICE_PREFIX} metering fault while {stage}", exc_info=exc)
     now = time.monotonic()
     with _meter_warning_lock:
         last = _meter_last_warning.get(stage)
