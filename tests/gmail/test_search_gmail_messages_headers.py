@@ -272,7 +272,7 @@ async def test_partial_metadata_failure_degrades_per_row(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_transient_batch_failure_recovers_on_retry(monkeypatch):
-    """A 429 inside the batch is retried sequentially and recovers."""
+    """A 503 inside the batch is retried sequentially and recovers."""
     import gmail.gmail_tools as gmail_tools
 
     monkeypatch.setattr(gmail_tools, "GMAIL_REQUEST_DELAY", 0)
@@ -284,8 +284,8 @@ async def test_transient_batch_failure_recovers_on_retry(monkeypatch):
         calls["count"] += 1
         if calls["count"] == 1:
             request.execute.side_effect = HttpError(
-                httplib2.Response({"status": "429"}),
-                b'{"error": {"errors": [{"reason": "rateLimitExceeded"}]}}',
+                httplib2.Response({"status": "503"}),
+                b'{"error": {"errors": [{"reason": "backendError"}]}}',
             )
         else:
             request.execute.return_value = _metadata_response("msg-1")

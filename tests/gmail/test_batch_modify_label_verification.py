@@ -179,7 +179,7 @@ async def test_missing_batch_result_is_not_applied_for_remove_only_request():
 async def test_retryable_batch_read_is_retried_sequentially(monkeypatch):
     monkeypatch.setattr("gmail.gmail_tools.GMAIL_RATE_LIMIT_BACKOFF", 0)
     monkeypatch.setattr("gmail.gmail_tools.GMAIL_REQUEST_DELAY", 0)
-    outcomes = iter([HttpError(_FakeResp(429), b"{}"), ["TRASH"]])
+    outcomes = iter([HttpError(_FakeResp(503), b"{}"), ["TRASH"]])
     service = _service({})
 
     def message_get(**kwargs):

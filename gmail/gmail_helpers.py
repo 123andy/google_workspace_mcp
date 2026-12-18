@@ -718,17 +718,20 @@ async def send_message_once(service, send_body: Dict[str, Any]) -> Dict[str, Any
 def _retryable_result_ids(
     results: Mapping[str, Mapping[str, Any]], item_ids: Iterable[str]
 ) -> list[str]:
-    """IDs whose batch sub-request failed with a transient, retryable error.
+    """IDs whose batch sub-request failed with a transient error worth one re-fetch.
 
     The batch API reports per-sub-request errors inside an otherwise successful
     response, so these are invisible to any client-side retry and have to be
-    re-fetched individually.
+    re-fetched individually. Parts refused for a per-minute rate limit are left
+    out: Google's per-user window is a rolling 60 seconds, so a re-fetch moments
+    later is refused too and still spends units. They keep the part's error.
     """
-    return [
-        item_id
-        for item_id in item_ids
-        if _is_retryable_error(results.get(item_id, {}).get("error"))
-    ]
+    refetch = []
+    for item_id in item_ids:
+        error = results.get(item_id, {}).get("error")
+        if _is_retryable_error(error) and not is_per_minute_rate_limit_error(error):
+            refetch.append(item_id)
+    return refetch
 
 
 def _parse_date_header(

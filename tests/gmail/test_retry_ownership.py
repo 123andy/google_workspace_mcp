@@ -7,6 +7,7 @@ reaches the socket.
 """
 
 import asyncio
+import json
 from typing import Any
 
 import httplib2
@@ -16,13 +17,19 @@ from googleapiclient.errors import HttpError
 
 import auth.google_auth as google_auth
 from auth.google_auth import build_google_service
-from core.gmail_quota import is_exhausted_quota_error, is_per_minute_rate_limit_error
+from core.gmail_quota import (
+    PER_MINUTE_LIMIT_HINT,
+    is_exhausted_quota_error,
+    is_per_minute_rate_limit_error,
+)
 from core.utils import handle_http_errors
 from gmail.gmail_helpers import _is_retryable_error, send_message_once
 from gmail.gmail_tools import (
     _fetch_message_with_retry,
+    batch_modify_gmail_message_labels,
     get_gmail_messages_content_batch,
     get_gmail_threads_content_batch,
+    search_gmail_messages,
 )
 from tests.auth.test_gmail_metering_transport import (
     FakeCredentials,
@@ -84,37 +91,109 @@ def test_only_per_minute_limits_are_retryable(
     assert _is_retryable_error(error) is expected
 
 
-@pytest.mark.asyncio
-async def test_batch_rate_limited_parts_are_refetched_once_each(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Before: 1 batch + 2 parts x 4 attempts = 9 requests. Now 1 + 2."""
-    limited = _error(429, "rateLimitExceeded")
-    service, fake_http = _gmail(
-        monkeypatch,
-        [
-            _batch_response(
-                [
-                    ("m1", 200, '{"id": "m1", "payload": {"headers": []}}'),
-                    ("m2", 429, limited),
-                    ("m3", 429, limited),
-                ]
-            ),
-            _json(429, limited),
-            _json(429, limited),
-        ],
+IDS = ["i1", "i2", "i3", "i4", "i5"]
+FAILED = ("i2", "i4")
+
+
+async def _search(service: Any) -> str:
+    return await _unwrap(search_gmail_messages)(
+        service=service,
+        query="q",
+        user_google_email="u@example.com",
+        include_headers=True,
     )
 
-    result = await _unwrap(get_gmail_messages_content_batch)(
+
+async def _content(service: Any) -> str:
+    return await _unwrap(get_gmail_messages_content_batch)(
         service=service,
-        message_ids=["m1", "m2", "m3"],
+        message_ids=IDS,
         user_google_email="u@example.com",
         format="metadata",
     )
 
-    assert len(fake_http.requests) == 3
-    assert "/batch" in fake_http.requests[0][0]
-    assert "m2" in result and "m3" in result
+
+async def _threads(service: Any) -> str:
+    return await _unwrap(get_gmail_threads_content_batch)(
+        service=service, thread_ids=IDS, user_google_email="u@example.com"
+    )
+
+
+async def _label_verify(service: Any) -> str:
+    return await _unwrap(batch_modify_gmail_message_labels)(
+        service=service,
+        user_google_email="u@example.com",
+        message_ids=IDS,
+        add_label_ids=["TRASH"],
+        verify=True,
+    )
+
+
+_LISTED = json.dumps({"messages": [{"id": i, "threadId": i} for i in IDS]})
+_METADATA = '{"id": "%s", "payload": {"headers": []}}'
+_THREAD = '{"id": "%s", "messages": []}'
+_LABELS = '{"id": "%s", "labelIds": ["TRASH"]}'
+
+# (tool runner, requests made before the batch, a successful part body)
+SITES = {
+    "search-headers": (_search, [_json(200, _LISTED)], _METADATA),
+    "content-batch": (_content, [], _METADATA),
+    "threads-batch": (_threads, [], _THREAD),
+    "label-verify": (_label_verify, [_json(200, "{}")], _LABELS),
+}
+
+
+def _parts(status: int, body: str, ok_body: str) -> list[tuple[str, int, str]]:
+    return [(i, status, body) if i in FAILED else (i, 200, ok_body % i) for i in IDS]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("site", list(SITES))
+async def test_rate_limited_batch_parts_are_not_refetched(
+    monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    """Google's window is a rolling 60 s: a re-fetch a second later is refused too."""
+    run, before, ok_body = SITES[site]
+    limited = _error(429, "rateLimitExceeded")
+    service, fake_http = _gmail(
+        monkeypatch, [*before, _batch_response(_parts(429, limited, ok_body))]
+    )
+
+    result = await run(service)
+
+    assert len(fake_http.requests) - len(before) == 1
+    assert "/batch" in fake_http.requests[-1][0]
+    assert PER_MINUTE_LIMIT_HINT in result
+    if site == "search-headers":
+        assert result.count("Headers: not fetched (Gmail rate limit or quota)") == 2
+    elif site == "label-verify":
+        assert "Could not verify (2): i2, i4" in result
+    else:
+        for item_id in FAILED:
+            assert f"{item_id}: <HttpError 429" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("site", list(SITES))
+async def test_5xx_batch_parts_are_refetched_once_each(
+    monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    run, before, ok_body = SITES[site]
+    backend = _error(503, "backendError")
+    service, fake_http = _gmail(
+        monkeypatch,
+        [
+            *before,
+            _batch_response(_parts(503, backend, ok_body)),
+            *[_json(200, ok_body % i) for i in FAILED],
+        ],
+    )
+
+    result = await run(service)
+
+    assert len(fake_http.requests) - len(before) == 1 + len(FAILED)
+    assert "HttpError" not in result
+    assert PER_MINUTE_LIMIT_HINT not in result
 
 
 @pytest.mark.asyncio
