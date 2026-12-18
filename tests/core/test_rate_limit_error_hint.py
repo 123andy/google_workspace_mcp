@@ -178,3 +178,35 @@ async def test_rate_limit_error_respects_mask_error_details(
     assert "Total Query Cost" not in message
     assert "rate limit or quota exceeded" in message
     assert "re-authenticate" not in message
+
+
+DRIVE_URI = "https://www.googleapis.com/drive/v3/files?alt=json"
+DRIVE_RATE_LIMIT_429 = (
+    b'{"error": {"code": 429, "message": "Rate limit exceeded.", '
+    b'"errors": [{"domain": "usageLimits", "reason": "rateLimitExceeded"}]}}'
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("service_type", "uri", "gmail_wording"),
+    [("drive", DRIVE_URI, False), ("gmail", GMAIL_URI, True)],
+)
+async def test_gmail_wording_only_for_gmail_tools(
+    service_type: str, uri: str, gmail_wording: bool
+) -> None:
+    @handle_http_errors("probe_tool", is_read_only=True, service_type=service_type)
+    async def tool(user_google_email: str = "user@example.com") -> None:
+        raise HttpError(
+            httplib2.Response({"status": 429}), DRIVE_RATE_LIMIT_429, uri=uri
+        )
+
+    with pytest.raises(ToolError) as excinfo:
+        await tool(user_google_email="user@example.com")
+
+    message = str(excinfo.value)
+    assert "rate limit or quota exceeded" in message
+    assert ("Gmail" in message) is gmail_wording
+    assert ("60 seconds" in message) is gmail_wording
+    if not gmail_wording:
+        assert "This limit resets each minute." in message
