@@ -185,3 +185,29 @@ async def test_rate_limit_message_says_whether_to_retry(
     assert "re-authenticate" not in message
     assert expected in message
     assert absent not in message
+
+
+@pytest.mark.asyncio
+async def test_rate_limited_batch_call_falls_back_to_one_attempt_per_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before: 1 refused batch + 3 messages x 4 attempts = 13 requests. Now 1 + 3."""
+    limited = _error(429, "rateLimitExceeded")
+    service, fake_http = _gmail(monkeypatch, [_json(429, limited)] * 4)
+
+    await _unwrap(get_gmail_messages_content_batch)(
+        service=service,
+        message_ids=["m1", "m2", "m3"],
+        user_google_email="u@example.com",
+        format="metadata",
+    )
+
+    assert len(fake_http.requests) == 4
+
+
+def test_rate_limit_check_tolerates_an_empty_error_body() -> None:
+    from core.utils import _is_rate_limit_or_quota_error
+
+    error = HttpError(httplib2.Response({"status": "403"}), b"")
+    error.content = None
+    assert _is_rate_limit_or_quota_error(error) is False

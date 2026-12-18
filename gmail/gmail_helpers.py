@@ -77,6 +77,20 @@ GMAIL_REQUEST_DELAY = 0.1
 # each: that re-fetch is the only retry batch traffic gets, so the inner fetch
 # must not run its own backoff ladder on top.
 BATCH_PART_REFETCH_RETRIES = 0
+DEFAULT_FETCH_RETRIES = 3
+
+
+def sequential_fallback_retries(batch_error: BaseException) -> int:
+    """Retries per item when a whole batch call failed and items go one by one.
+
+    If the batch was refused for a per-minute rate limit, each item gets one
+    attempt: a retry ladder per item would send several times the batch's
+    requests into a limit that is already exceeded.
+    """
+    if is_per_minute_rate_limit_error(batch_error):
+        return BATCH_PART_REFETCH_RETRIES
+    return DEFAULT_FETCH_RETRIES
+
 
 RAW_BODY_TRUNCATE_LIMIT = 20000
 MAX_PAGINATED_MESSAGE_BYTES = 64 * 1024 * 1024

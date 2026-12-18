@@ -80,6 +80,7 @@ from gmail.gmail_limits import (
 )
 from gmail.gmail_helpers import (
     BATCH_PART_REFETCH_RETRIES,
+    sequential_fallback_retries,
     DRAFT_LIST_DEFAULT_PAGE_SIZE,
     DRAFT_LIST_MAX_PAGE_SIZE,
     FILTER_APPLY_DEFAULT_MAX_MESSAGES,
@@ -1932,6 +1933,7 @@ async def _fetch_search_result_headers(
                     message_id=mid,
                     message_format="metadata",
                     log_prefix="search_gmail_messages",
+                    max_retries=sequential_fallback_retries(batch_error),
                 )
                 results[mid_result] = {"data": msg_data, "error": error}
                 await asyncio.sleep(GMAIL_REQUEST_DELAY)
@@ -2568,6 +2570,7 @@ async def get_gmail_messages_content_batch(
                     message_id=mid,
                     message_format=message_format,
                     log_prefix="get_gmail_messages_content_batch",
+                    max_retries=sequential_fallback_retries(batch_error),
                 )
                 results[mid_result] = {"data": msg_data, "error": error}
                 # Brief delay between requests to allow connection cleanup
@@ -5002,6 +5005,7 @@ async def get_gmail_threads_content_batch(
                     service,
                     thread_id=tid,
                     log_prefix="get_gmail_threads_content_batch",
+                    max_retries=sequential_fallback_retries(batch_error),
                 )
                 results[tid_result] = {"data": thread_data, "error": error}
                 # Brief delay between requests to allow connection cleanup
@@ -5672,6 +5676,7 @@ async def _verify_batch_label_changes(
                     item_id=mid,
                     item_label="message",
                     log_prefix="batch_modify_gmail_message_labels",
+                    max_retries=sequential_fallback_retries(batch_error),
                 )
                 results[mid_result] = {"data": data, "error": error}
                 await asyncio.sleep(GMAIL_REQUEST_DELAY)

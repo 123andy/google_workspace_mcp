@@ -1246,7 +1246,7 @@ def _is_rate_limit_or_quota_error(error: HttpError) -> bool:
         return False
     try:
         payload = json.loads(error.content)
-    except ValueError:
+    except (TypeError, ValueError):
         return False
     for entry in payload if isinstance(payload, list) else [payload]:
         err = entry.get("error") if isinstance(entry, dict) else None
