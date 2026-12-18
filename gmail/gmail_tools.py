@@ -129,10 +129,10 @@ from gmail.gmail_helpers import (
     html_newlines_to_br,
     html_to_text_preserving_breaks,
     modify_gmail_thread_labels,
+    quota_failure_note,
     read_gmail_message_page,
     send_message_once,
     sequential_fallback_ids,
-    sequential_fallback_retries,
     update_gmail_filter,
 )
 from gmail.gmail_web_mime import TextDirection
@@ -1934,7 +1934,6 @@ async def _fetch_search_result_headers(
                     message_id=mid,
                     message_format="metadata",
                     log_prefix="search_gmail_messages",
-                    max_retries=sequential_fallback_retries(batch_error),
                 )
                 results[mid_result] = {"data": msg_data, "error": error}
                 await asyncio.sleep(GMAIL_REQUEST_DELAY)
@@ -2529,6 +2528,7 @@ async def get_gmail_messages_content_batch(
     message_ids, remaining_ids = clamp_ids(message_ids, id_cap)
 
     output_messages = []
+    failed_errors: List[Any] = []
     message_format: Literal["metadata", "full"] = (
         "metadata" if format == "metadata" or body_format == "raw" else "full"
     )
@@ -2571,7 +2571,6 @@ async def get_gmail_messages_content_batch(
                     message_id=mid,
                     message_format=message_format,
                     log_prefix="get_gmail_messages_content_batch",
-                    max_retries=sequential_fallback_retries(batch_error),
                 )
                 results[mid_result] = {"data": msg_data, "error": error}
                 # Brief delay between requests to allow connection cleanup
@@ -2617,6 +2616,7 @@ async def get_gmail_messages_content_batch(
             entry = results.get(mid, {"data": None, "error": "No result"})
 
             if entry["error"]:
+                failed_errors.append(entry["error"])
                 output_messages.append(f"⚠️ Message {mid}: {entry['error']}\n")
             else:
                 message = entry["data"]
@@ -2686,6 +2686,9 @@ async def get_gmail_messages_content_batch(
     # Combine all messages with separators
     final_output = f"Retrieved {len(message_ids)} messages:\n\n"
     final_output += "\n---\n\n".join(output_messages)
+    quota_note = quota_failure_note(failed_errors)
+    if quota_note:
+        final_output += "\n\n" + quota_note
     if remaining_ids:
         final_output += "\n\n" + ids_over_cap_note(
             tool="get_gmail_messages_content_batch",
@@ -4970,6 +4973,7 @@ async def get_gmail_threads_content_batch(
     thread_ids, remaining_ids = clamp_ids(thread_ids, id_cap)
 
     output_threads = []
+    failed_errors: List[Any] = []
 
     def _batch_callback(request_id, response, exception):
         """Callback for batch requests"""
@@ -5006,7 +5010,6 @@ async def get_gmail_threads_content_batch(
                     service,
                     thread_id=tid,
                     log_prefix="get_gmail_threads_content_batch",
-                    max_retries=sequential_fallback_retries(batch_error),
                 )
                 results[tid_result] = {"data": thread_data, "error": error}
                 # Brief delay between requests to allow connection cleanup
@@ -5039,6 +5042,7 @@ async def get_gmail_threads_content_batch(
             entry = results.get(tid, {"data": None, "error": "No result"})
 
             if entry["error"]:
+                failed_errors.append(entry["error"])
                 output_threads.append(f"⚠️ Thread {tid}: {entry['error']}\n")
             else:
                 thread = entry["data"]
@@ -5076,6 +5080,9 @@ async def get_gmail_threads_content_batch(
     # Combine all threads with separators
     header = f"Retrieved {len(thread_ids)} threads:"
     output = header + "\n\n" + "\n---\n\n".join(output_threads)
+    quota_note = quota_failure_note(failed_errors)
+    if quota_note:
+        output += "\n\n" + quota_note
     if remaining_ids:
         output += "\n\n" + ids_over_cap_note(
             tool="get_gmail_threads_content_batch",
@@ -5677,7 +5684,6 @@ async def _verify_batch_label_changes(
                     item_id=mid,
                     item_label="message",
                     log_prefix="batch_modify_gmail_message_labels",
-                    max_retries=sequential_fallback_retries(batch_error),
                 )
                 results[mid_result] = {"data": data, "error": error}
                 await asyncio.sleep(GMAIL_REQUEST_DELAY)
