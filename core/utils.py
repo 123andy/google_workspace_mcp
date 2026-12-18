@@ -34,7 +34,11 @@ from auth.oauth_config import (
     is_stateless_mode,
 )
 from .file_limits import get_max_office_xml_bytes
-from .gmail_quota import EXHAUSTED_QUOTA_HINT, quota_error_hint
+from .gmail_quota import (
+    EXHAUSTED_QUOTA_HINT,
+    is_per_minute_rate_limit_error,
+    quota_error_hint,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1284,6 +1288,15 @@ def _is_apps_script_api_disabled_for_user(error: HttpError, error_details: str) 
     return status == 403 and "has not enabled the Apps Script API" in error_details
 
 
+# For rate limits from Google APIs other than Gmail, whose windows and
+# concurrency rules differ; Gmail's own hints live in core.gmail_quota.
+GOOGLE_PER_MINUTE_LIMIT_HINT = (
+    "This limit resets each minute. LLM: Wait a minute, then retry with fewer or "
+    "smaller requests (smaller page sizes, fewer IDs per call, metadata instead of "
+    "full content)."
+)
+
+
 def handle_http_errors(
     tool_name: str, is_read_only: bool = False, service_type: Optional[str] = None
 ):
@@ -1371,7 +1384,12 @@ def handle_http_errors(
                             f"Script API', wait a minute, and retry."
                         )
                     elif _is_rate_limit_or_quota_error(error):
-                        hint = quota_error_hint(error) or EXHAUSTED_QUOTA_HINT
+                        if service_type == "gmail":
+                            hint = quota_error_hint(error) or EXHAUSTED_QUOTA_HINT
+                        elif is_per_minute_rate_limit_error(error):
+                            hint = GOOGLE_PER_MINUTE_LIMIT_HINT
+                        else:
+                            hint = EXHAUSTED_QUOTA_HINT
                         message = (
                             f"API error in {tool_name}: {error_summary}. "
                             "Google API rate limit or quota exceeded (not an authentication failure). "

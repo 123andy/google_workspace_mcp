@@ -350,7 +350,7 @@ def test_concurrency_is_told_apart_by_message(
 
 @pytest.mark.asyncio
 async def test_concurrency_message_does_not_say_wait_60_seconds() -> None:
-    @handle_http_errors("probe_tool")
+    @handle_http_errors("probe_tool", service_type="gmail")
     async def probe() -> None:
         raise _raw_http_error(429, CONCURRENCY_429)
 
@@ -420,7 +420,7 @@ async def test_sends_are_never_retried(
 async def test_rate_limit_message_says_whether_to_retry(
     reason: str, expected: str, absent: str
 ) -> None:
-    @handle_http_errors("probe_tool")
+    @handle_http_errors("probe_tool", service_type="gmail")
     async def probe() -> None:
         raise _http_error(403, reason)
 
@@ -488,7 +488,7 @@ def test_error_body_shapes_are_classified(
 async def test_rate_limit_message_reads_every_body_shape(
     body: str, expected: str, absent: str
 ) -> None:
-    @handle_http_errors("probe_tool")
+    @handle_http_errors("probe_tool", service_type="gmail")
     async def probe() -> None:
         raise _raw_http_error(403, body)
 
