@@ -5,11 +5,14 @@ import threading
 import pytest
 from fastmcp import Client, FastMCP
 
+import core.gmail_quota as gq
 from core.server import (
     _freeze_startup_heap,
+    _gmail_quota_meter,
     _google_api_executor,
     get_google_api_workers,
 )
+from gmail.gmail_limits import THREADS_BATCH_MAX_IDS_ENV
 
 _ENV = "WORKSPACE_MCP_GOOGLE_API_WORKERS"
 
@@ -73,4 +76,34 @@ async def test_lifespan_rejects_invalid_google_api_timeout(monkeypatch):
 
     with pytest.raises(ValueError, match="WORKSPACE_MCP_GOOGLE_API_TIMEOUT_SECONDS"):
         async with _google_api_executor(FastMCP("probe")):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_gmail_quota_lifespan_attaches_counter_to_the_server_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gq, "get_configured_kv_store", lambda: None)
+    probe_server = FastMCP("probe", lifespan=_gmail_quota_meter)
+
+    @probe_server.tool()
+    async def counter_loop_is_server_loop() -> bool:
+        return gq.get_gmail_unit_counter()._loop is asyncio.get_running_loop()
+
+    async with Client(probe_server) as client:
+        result = await client.call_tool("counter_loop_is_server_loop", {})
+
+    assert result.data is True
+    assert gq.get_gmail_unit_counter()._loop is None
+
+
+@pytest.mark.asyncio
+async def test_gmail_quota_lifespan_rejects_invalid_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(THREADS_BATCH_MAX_IDS_ENV, "many")
+    probe_server = FastMCP("probe", lifespan=_gmail_quota_meter)
+
+    with pytest.raises(Exception, match=THREADS_BATCH_MAX_IDS_ENV):
+        async with Client(probe_server):
             pass
