@@ -391,6 +391,41 @@ def parse_batch_response(
         return None
 
 
+# Reasons for limits that reset within a minute, so a short wait and one retry
+# can succeed. Google also reports per-user concurrency this way.
+PER_MINUTE_RATE_LIMIT_REASONS = frozenset(
+    {"rateLimitExceeded", "userRateLimitExceeded", "RATE_LIMIT_EXCEEDED"}
+)
+# Reasons for quotas that a retry this minute cannot fix (daily, storage).
+EXHAUSTED_QUOTA_REASONS = frozenset(
+    {
+        "dailyLimitExceeded",
+        "dailyLimitExceededUnreg",
+        "quotaExceeded",
+        "storageQuotaExceeded",
+    }
+)
+
+
+def is_per_minute_rate_limit_error(error: Any) -> bool:
+    """True for an HttpError that a retry after a short wait can fix.
+
+    A 429, or a 403 whose reason is a per-minute rate limit. Daily and storage
+    quota errors are not: retrying them only spends more of the minute's units.
+    """
+    status = getattr(getattr(error, "resp", None), "status", None)
+    try:
+        status = int(status)
+    except (TypeError, ValueError):
+        return False
+    reason = error_reason(getattr(error, "content", None))
+    if reason in EXHAUSTED_QUOTA_REASONS:
+        return False
+    if status == 429:
+        return True
+    return status == 403 and reason in PER_MINUTE_RATE_LIMIT_REASONS
+
+
 # --- Per-user per-minute counter -------------------------------------------------------
 
 
