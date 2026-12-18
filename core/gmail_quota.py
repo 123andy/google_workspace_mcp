@@ -474,9 +474,9 @@ def is_exhausted_quota_error(error: Any) -> bool:
 
 
 PER_MINUTE_LIMIT_HINT = (
-    "Gmail's per-user limit is a rolling 60-second window; a new minute does not "
-    "reset it. LLM: Wait a full 60 seconds before retrying, then use fewer results "
-    "per search and avoid parallel Gmail calls."
+    "Gmail's per-user limit behaves like a rolling 60-second window; a new minute "
+    "does not reset it. LLM: Wait a full 60 seconds before retrying, then request "
+    "fewer messages per call and avoid parallel Gmail calls."
 )
 CONCURRENCY_LIMIT_HINT = (
     "Gmail refused this because too many requests for this user ran at once. "
