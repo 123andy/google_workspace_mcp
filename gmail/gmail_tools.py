@@ -16,7 +16,17 @@ from dataclasses import dataclass
 from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Annotated, Optional, List, Dict, Literal, Any, Tuple, Union
+from typing import (
+    Annotated,
+    Any,
+    Collection,
+    Dict,
+    List,
+    Literal,
+    Optional,
+    Tuple,
+    Union,
+)
 from urllib.parse import unquote, urlparse, urlunsplit
 
 from email.message import EmailMessage
@@ -46,6 +56,7 @@ from core.file_limits import (
     get_max_file_bytes,
 )
 from core.gcs_attachment_storage import gcs_files_enabled
+from core.gmail_quota import quota_error_hint
 from core.config import get_transport_mode
 from core.http_utils import ssrf_safe_stream
 from core.utils import (
@@ -1885,18 +1896,22 @@ def _prepare_gmail_message(
 
 
 async def _fetch_search_result_headers(
-    service, message_ids: List[str]
+    service,
+    message_ids: List[str],
+    quota_errors: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Optional[Dict[str, str]]]:
     """Fetch metadata headers for search result message IDs.
 
     Uses the Gmail batch HTTP endpoint (one request per
     GMAIL_SEARCH_HEADER_BATCH_SIZE chunk, with a delay between chunks),
     falling back to sequential fetches with a delay if the batch API fails.
-    Messages that fail inside a batch with a retryable error (typically
-    transient per-user concurrency 429s) or return unreadable metadata are
-    re-fetched once each afterwards; the sequential fallback has already run
-    its own retries. A message that still cannot be fetched maps to None so
-    the caller can degrade that row instead of failing the whole search.
+    Messages that fail inside a batch with a transient error (such as a 5xx)
+    or return unreadable metadata are re-fetched once each afterwards; the
+    sequential fallback has already run its own retries. Parts refused for a
+    rate limit or quota are not re-fetched. A message that still cannot be
+    fetched maps to None so the caller can degrade that row instead of failing
+    the whole search; when it failed on a rate limit or quota, its error is
+    also put in ``quota_errors``.
     """
     headers_by_id: Dict[str, Optional[Dict[str, str]]] = {}
     refetch_ids: List[str] = []
@@ -1951,6 +1966,8 @@ async def _fetch_search_result_headers(
                 headers_by_id[mid] = None
                 if mid in retryable_ids:
                     refetch_ids.append(mid)
+                elif quota_errors is not None and quota_error_hint(entry["error"]):
+                    quota_errors[mid] = entry["error"]
             else:
                 try:
                     headers_by_id[mid] = _extract_search_metadata(entry["data"])
@@ -1961,9 +1978,7 @@ async def _fetch_search_result_headers(
                     headers_by_id[mid] = None
                     refetch_ids.append(mid)
 
-    # Re-fetch those once each, one at a time. Batch failures are usually
-    # Gmail's per-user concurrency limit (429), which sequential requests
-    # don't hit.
+    # Re-fetch those once each, one at a time.
     if refetch_ids:
         logger.info(
             f"[search_gmail_messages] Retrying {len(refetch_ids)} failed metadata fetches sequentially"
@@ -1988,6 +2003,8 @@ async def _fetch_search_result_headers(
                 logger.warning(
                     f"[search_gmail_messages] Metadata fetch failed for message {mid} after retry: {error}"
                 )
+                if quota_errors is not None and quota_error_hint(error):
+                    quota_errors[mid] = error
 
     return headers_by_id
 
@@ -2006,6 +2023,7 @@ def _format_gmail_results_plain(
     next_page_token: Optional[str] = None,
     headers_by_id: Optional[Dict[str, Optional[Dict[str, str]]]] = None,
     user_google_email: Optional[str] = None,
+    rate_limited_ids: Collection[str] = (),
 ) -> str:
     """Format Gmail search results in clean, LLM-friendly plain text."""
     if not messages:
@@ -2059,6 +2077,8 @@ def _format_gmail_results_plain(
             headers = headers_by_id.get(message_id)
             if message_id not in headers_by_id:
                 lines.append("     Headers: not fetched (over the header limit)")
+            elif headers is None and message_id in rate_limited_ids:
+                lines.append("     Headers: not fetched (Gmail rate limit or quota)")
             elif headers is None:
                 lines.append("     Headers: unavailable (metadata fetch failed)")
             else:
@@ -2181,6 +2201,7 @@ async def search_gmail_messages(
     next_page_token = response.get("nextPageToken")
 
     headers_by_id: Optional[Dict[str, Optional[Dict[str, str]]]] = None
+    header_quota_errors: Dict[str, Any] = {}
     if include_headers and messages:
         result_ids = [
             msg["id"]
@@ -2190,7 +2211,9 @@ async def search_gmail_messages(
         header_cap = get_gmail_search_max_headers()
         result_ids, skipped_ids = clamp_ids(result_ids, header_cap)
         try:
-            headers_by_id = await _fetch_search_result_headers(service, result_ids)
+            headers_by_id = await _fetch_search_result_headers(
+                service, result_ids, quota_errors=header_quota_errors
+            )
         except Exception as exc:
             logger.exception(
                 "[search_gmail_messages] Header enrichment failed; "
@@ -2200,13 +2223,21 @@ async def search_gmail_messages(
             headers_by_id = dict.fromkeys(result_ids)
         if skipped_ids:
             notes.append(search_headers_note(header_cap, skipped_ids))
+        quota_note = quota_failure_note(header_quota_errors.values())
+        if quota_note:
+            notes.append(quota_note)
     if page_size != requested_page_size and messages:
         notes.append(
             search_page_size_note(requested_page_size, page_size, bool(next_page_token))
         )
 
     formatted_output = _format_gmail_results_plain(
-        messages, query, next_page_token, headers_by_id, user_google_email
+        messages,
+        query,
+        next_page_token,
+        headers_by_id,
+        user_google_email,
+        rate_limited_ids=header_quota_errors.keys(),
     )
     if notes:
         formatted_output += "\n\n" + "\n".join(notes)
@@ -2576,9 +2607,9 @@ async def get_gmail_messages_content_batch(
                 # Brief delay between requests to allow connection cleanup
                 await asyncio.sleep(GMAIL_REQUEST_DELAY)
 
-        # Sub-requests that failed with a transient error (e.g. 429 rate limit)
-        # inside an otherwise successful batch response: re-fetch only those IDs
-        # and merge. The sequential fallback has already exhausted its retries.
+        # Sub-requests that failed with a transient error (e.g. a 5xx) inside an
+        # otherwise successful batch response: re-fetch only those IDs and merge.
+        # Rate-limited parts keep their error (see _retryable_result_ids).
         retryable_ids = (
             _retryable_result_ids(results, chunk_ids) if batch_completed else []
         )
@@ -2587,7 +2618,7 @@ async def get_gmail_messages_content_batch(
                 f"[get_gmail_messages_content_batch] {len(retryable_ids)}/{len(chunk_ids)} "
                 f"messages failed with retryable errors; re-fetching: {retryable_ids}"
             )
-            # Backoff briefly so the rate limit has time to reset.
+            # Back off briefly before re-fetching.
             await asyncio.sleep(GMAIL_RATE_LIMIT_BACKOFF)
             for mid in retryable_ids:
                 mid_result, msg_data, error = await _fetch_message_with_retry(
@@ -5015,9 +5046,9 @@ async def get_gmail_threads_content_batch(
                 # Brief delay between requests to allow connection cleanup
                 await asyncio.sleep(GMAIL_REQUEST_DELAY)
 
-        # Sub-requests that failed with a transient error (e.g. 429 rate limit)
-        # inside an otherwise successful batch response: re-fetch only those IDs
-        # and merge. The sequential fallback has already exhausted its retries.
+        # Sub-requests that failed with a transient error (e.g. a 5xx) inside an
+        # otherwise successful batch response: re-fetch only those IDs and merge.
+        # Rate-limited parts keep their error (see _retryable_result_ids).
         retryable_ids = (
             _retryable_result_ids(results, chunk_ids) if batch_completed else []
         )
@@ -5630,6 +5661,7 @@ async def _verify_batch_label_changes(
     message_ids: List[str],
     add_label_ids: Optional[List[str]],
     remove_label_ids: Optional[List[str]],
+    quota_errors: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """Read the messages back to see which requested label changes actually landed.
 
@@ -5641,7 +5673,8 @@ async def _verify_batch_label_changes(
     Returns a per-ID status: ``applied`` (end state matches the request),
     ``not_applied`` (message exists, labels do not match), ``unresolved``
     (the ID does not currently resolve to a message), or ``unverified`` (the
-    read-back itself failed, so nothing can be claimed either way).
+    read-back itself failed, so nothing can be claimed either way). Read-backs
+    refused for a rate limit or quota also put their error in ``quota_errors``.
     """
     wanted = set(add_label_ids or ())
     unwanted = set(remove_label_ids or ())
@@ -5720,6 +5753,8 @@ async def _verify_batch_label_changes(
                 continue
             error = entry.get("error")
             if error is not None:
+                if quota_errors is not None and quota_error_hint(error):
+                    quota_errors[mid] = error
                 statuses[mid] = (
                     "unresolved" if _http_error_status(error) == 404 else "unverified"
                 )
@@ -5851,8 +5886,13 @@ async def batch_modify_gmail_message_labels(
             "asked for, not what changed. Re-run with verify=True to confirm."
         ) + (f"\n\n{thread_report}" if thread_report else "")
 
+    verify_quota_errors: Dict[str, Any] = {}
     statuses = await _verify_batch_label_changes(
-        service, message_ids, add_label_ids, remove_label_ids
+        service,
+        message_ids,
+        add_label_ids,
+        remove_label_ids,
+        quota_errors=verify_quota_errors,
     )
     applied = [mid for mid in message_ids if statuses.get(mid) == "applied"]
     not_applied = [mid for mid in message_ids if statuses.get(mid) == "not_applied"]
@@ -5880,6 +5920,9 @@ async def batch_modify_gmail_message_labels(
             f"Could not verify ({len(unverified)}): {_format_id_list(unverified)}\n"
             "  The read-back failed; the change may or may not have been applied."
         )
+        quota_note = quota_failure_note(verify_quota_errors.values())
+        if quota_note:
+            lines.append(f"  {quota_note}")
 
     if thread_report:
         lines.append("")

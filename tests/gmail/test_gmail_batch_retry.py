@@ -131,8 +131,8 @@ def _b64(text):
 
 
 @pytest.mark.asyncio
-async def test_batch_refetches_only_rate_limited_sub_requests(monkeypatch):
-    """A 429 sub-request is re-fetched; successful IDs are fetched exactly once."""
+async def test_batch_refetches_only_failed_5xx_sub_requests(monkeypatch):
+    """A 503 sub-request is re-fetched; successful IDs are fetched exactly once."""
     # Track every message_get call per ID.
     calls = {"msg-1": 0, "msg-2": 0}
 
@@ -140,9 +140,9 @@ async def test_batch_refetches_only_rate_limited_sub_requests(monkeypatch):
         mid = kwargs["id"]
         calls[mid] += 1
         request = Mock()
-        # msg-2 fails with 429 on its FIRST call only; retries succeed.
+        # msg-2 fails with 503 on its FIRST call only; retries succeed.
         if mid == "msg-2" and calls[mid] == 1:
-            request.execute.side_effect = HttpError(_FakeResp(429), b"{}")
+            request.execute.side_effect = HttpError(_FakeResp(503), b"{}")
         else:
             request.execute.return_value = _message_response(mid)
         return request
@@ -165,7 +165,7 @@ async def test_batch_refetches_only_rate_limited_sub_requests(monkeypatch):
     assert "Subject msg-1" in result
     assert "Subject msg-2" in result
 
-    # Retry contract: msg-1 (success) fetched once; msg-2 (429) fetched twice
+    # Retry contract: msg-1 (success) fetched once; msg-2 (503) fetched twice
     # (initial + redo). Successful IDs must NOT be re-fetched.
     assert calls == {"msg-1": 1, "msg-2": 2}
 
@@ -204,8 +204,8 @@ async def test_batch_does_not_refetch_non_retryable_errors(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_thread_batch_refetches_rate_limited_thread(monkeypatch):
-    """Regression: a 429 on one thread sub-request (batch succeeds) is re-fetched.
+async def test_thread_batch_refetches_failed_5xx_thread(monkeypatch):
+    """Regression: a 503 on one thread sub-request (batch succeeds) is re-fetched.
 
     The redo loop runs even when batch.execute() succeeds, so the per-thread
     fetch helper must live outside the batch-exception handler (previously it
@@ -217,9 +217,9 @@ async def test_thread_batch_refetches_rate_limited_thread(monkeypatch):
         tid = kwargs["id"]
         calls[tid] += 1
         request = Mock()
-        # thread-2 fails with 429 on its FIRST call only; retries succeed.
+        # thread-2 fails with 503 on its FIRST call only; retries succeed.
         if tid == "thread-2" and calls[tid] == 1:
-            request.execute.side_effect = HttpError(_FakeResp(429), b"{}")
+            request.execute.side_effect = HttpError(_FakeResp(503), b"{}")
         else:
             request.execute.return_value = _thread_response(tid, f"msg-{tid}")
         return request
